@@ -1,13 +1,15 @@
 // Main UI controller for Funding Cap Predictor (pure DOM, zero dependencies).
 
 import { CLAMP_BAND, evaluateMarketPrediction } from "./math.js";
-import { EXCHANGE_ORDER, fetchExchange, normalizeBaseSymbol } from "./exchanges.js";
-import { renderPremiumSvg } from "./svg.js";
+import { EXCHANGE_ORDER, fetchExchange, normalizeBaseSymbol } from "./exchanges.js?v=20261222-1";
+import { renderPremiumSvg } from "./svg.js?v=20261222-1";
 
 const HOT_SYMBOLS = ["INIT", "BTC", "PEPE", "TRUMP", "ETH", "SOL", "DOGE", "ENA"];
 const RECENT_KEY = "fcp_recent_symbols_v1";
+const THEME_KEY = "fcp_theme_v1";
 const MAX_RECENT = 8;
 const AUTO_REFRESH_MS = 30000;
+const OKX_PROXY_HINT = "请确认代理将 www.okx.com 走非受限区节点";
 
 const state = {
   symbol: "INIT",
@@ -18,6 +20,7 @@ const state = {
   countdownTimer: null,
   assumedRemaining: null, // decimal ratio (e.g. 0.01 = 1%) or null for live P_now
   results: new Map(), // id -> exchange result object
+  retrying: new Set(), // exchange ids currently retrying individually
   expanded: new Set(), // expanded exchange ids
   chartModes: new Map(), // id -> "zoom" | "full"
   lastUpdatedAt: null,
@@ -30,6 +33,10 @@ const el = {
   hotChips: document.getElementById("hot-chips"),
   recentGroup: document.getElementById("recent-group"),
   recentChips: document.getElementById("recent-chips"),
+  themeToggle: document.getElementById("theme-toggle"),
+  themeIcon: document.getElementById("theme-icon"),
+  themeLabel: document.getElementById("theme-label"),
+  metaThemeColor: document.querySelector('meta[name="theme-color"]'),
   refreshBtn: document.getElementById("refresh-btn"),
   refreshDot: document.getElementById("refresh-dot"),
   refreshLabel: document.getElementById("refresh-label"),
@@ -125,6 +132,47 @@ function saveRecent(symbol) {
     localStorage.setItem(RECENT_KEY, JSON.stringify(current.slice(0, MAX_RECENT)));
   } catch {
     // ignore storage errors
+  }
+}
+
+function getStoredTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === "light" || saved === "dark" ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function getSystemTheme() {
+  try {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function applyTheme(theme, persist = true) {
+  const normalized = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = normalized;
+  if (el.metaThemeColor) {
+    el.metaThemeColor.setAttribute("content", normalized === "light" ? "#f1f5f9" : "#070b11");
+  }
+  if (el.themeToggle) {
+    const isLight = normalized === "light";
+    el.themeToggle.setAttribute("aria-pressed", isLight ? "true" : "false");
+    el.themeToggle.setAttribute("aria-label", isLight ? "切换到黑夜模式" : "切换到白天模式");
+    if (el.themeIcon) el.themeIcon.textContent = isLight ? "🌙" : "☀️";
+    if (el.themeLabel) el.themeLabel.textContent = isLight ? "黑夜" : "白天";
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_KEY, normalized);
+    } catch {
+      // ignore storage errors
+    }
   }
 }
 
@@ -449,9 +497,116 @@ function buildDrawerRow(res, pred) {
   }
   innerChildren.push(chartCard, paramsCard);
 
-  return h("tr", { className: "drawer-row" }, [
+  return h("tr", { className: "drawer-row", dataset: { exchangeId: res.id, rowKind: "drawer" } }, [
     h("td", { colSpan: 7 }, [h("div", { className: "drawer-inner" }, innerChildren)]),
   ]);
+}
+
+function buildThreshLine({ side, label, value, delta, role }) {
+  const colorClass = side === "cap" ? "pos" : "neg";
+  if (!Number.isFinite(value)) {
+    return h("div", { className: "thresh-line dim" }, [`${label} —`]);
+  }
+  const classes = ["thresh-line"];
+  if (role === "primary") classes.push("is-primary", side === "cap" ? "cap-side" : "floor-side", colorClass);
+  else if (role === "secondary") classes.push("is-secondary");
+  else classes.push(colorClass);
+
+  const children = [];
+  if (role === "primary") {
+    children.push(h("span", { className: "thresh-near-tag", textContent: "近" }));
+  }
+  children.push(h("span", { className: "thresh-val", textContent: `${label} ${fmtPct(value, 2)}` }));
+  if (Number.isFinite(delta)) {
+    children.push(h("span", { className: "thresh-diff", textContent: `(差 ${fmtPct(delta, 2)})` }));
+  }
+  return h("div", { className: classes.join(" ") }, children);
+}
+
+function buildDualProgress(res, pred) {
+  const timePct = pred.M > 0 ? Math.max(0, Math.min(100, (pred.k / pred.M) * 100)) : 0;
+  const weightAccPct = Math.max(0, Math.min(100, 100 - pred.wRemPct));
+  const weightRemPct = Math.max(0, Math.min(100, pred.wRemPct));
+
+  return h("div", { className: "dual-prog" }, [
+    h(
+      "div",
+      {
+        className: "dual-prog-row",
+        title: `时间进度：已过 ${pred.k} / ${pred.M} 样本 (${timePct.toFixed(1)}%)`,
+      },
+      [
+        h("span", { className: "dual-prog-label", textContent: "时间" }),
+        h("div", { className: "prog-bar-wrap" }, [
+          h("div", { className: "prog-bar-fill time", style: `width:${timePct.toFixed(1)}%` }),
+        ]),
+        h("span", { className: "dual-prog-val", textContent: `${timePct.toFixed(1)}% (${pred.k}/${pred.M})` }),
+      ]
+    ),
+    h(
+      "div",
+      {
+        className: "dual-prog-row",
+        title: res.isHyperliquid
+          ? `Hyperliquid 5s 等权 SMA：已累计 ${weightAccPct.toFixed(1)}%，剩余权重 ${weightRemPct.toFixed(1)}%`
+          : `线性 TWAP (w_i=i)：已累计权重 ${weightAccPct.toFixed(1)}%，剩余权重 ${weightRemPct.toFixed(1)}%`,
+      },
+      [
+        h("span", {
+          className: "dual-prog-label",
+          textContent: res.isHyperliquid ? "等权" : "权重",
+        }),
+        h("div", { className: "prog-bar-wrap" }, [
+          h("div", { className: "prog-bar-fill weight", style: `width:${weightAccPct.toFixed(1)}%` }),
+        ]),
+        h("span", {
+          className: "dual-prog-val weight-accent",
+          textContent: res.isHyperliquid
+            ? `SMA 剩 ${weightRemPct.toFixed(1)}%`
+            : `${weightAccPct.toFixed(1)}% · 剩 ${weightRemPct.toFixed(1)}%`,
+        }),
+      ]
+    ),
+  ]);
+}
+
+function replaceExchangeRow(id) {
+  const meta = EXCHANGE_ORDER.find((m) => m.id === id);
+  if (!meta) return;
+  const existing = Array.from(el.matrixBody.querySelectorAll(`tr[data-exchange-id="${id}"]`));
+  const nextRows = buildRow(meta);
+  if (existing.length === 0) {
+    renderTable();
+    return;
+  }
+  const anchor = existing[0];
+  const parent = anchor.parentNode;
+  for (const node of nextRows) {
+    parent.insertBefore(node, anchor);
+  }
+  for (const old of existing) {
+    old.remove();
+  }
+}
+
+async function retryExchange(id) {
+  if (state.retrying.has(id)) return;
+  const sym = state.symbol;
+  const seq = state.requestSeq;
+  state.retrying.add(id);
+  replaceExchangeRow(id);
+  try {
+    const res = await fetchExchange(id, sym);
+    if (seq !== state.requestSeq || sym !== state.symbol) return;
+    state.results.set(id, res);
+    state.lastUpdatedAt = Date.now();
+  } finally {
+    if (seq === state.requestSeq) {
+      state.retrying.delete(id);
+      replaceExchangeRow(id);
+      updateKpis();
+    }
+  }
 }
 
 function buildRow(meta) {
@@ -461,7 +616,7 @@ function buildRow(meta) {
   // Loading placeholder
   if (!res) {
     return [
-      h("tr", { className: "matrix-row muted" }, [
+      h("tr", { className: "matrix-row muted", dataset: { exchangeId: meta.id } }, [
         h("td", {}, [
           h("div", { className: "venue-cell" }, [
             h("div", { className: "venue-top" }, [
@@ -479,7 +634,7 @@ function buildRow(meta) {
   // Unlisted graceful mute
   if (res.status === "unlisted") {
     return [
-      h("tr", { className: "matrix-row muted" }, [
+      h("tr", { className: "matrix-row muted", dataset: { exchangeId: meta.id } }, [
         h("td", {}, [
           h("div", { className: "venue-cell" }, [
             h("div", { className: "venue-top" }, [
@@ -496,10 +651,17 @@ function buildRow(meta) {
     ];
   }
 
-  // Error isolated row
+  // Error isolated row with single-exchange retry
   if (res.status === "error") {
+    const isRetrying = state.retrying.has(meta.id);
+    const errChildren = [
+      h("div", { className: "err-msg", textContent: res.error || "接口异常" }),
+    ];
+    if (meta.id === "okx") {
+      errChildren.push(h("div", { className: "err-hint", textContent: `排查提示：${OKX_PROXY_HINT}` }));
+    }
     return [
-      h("tr", { className: "matrix-row muted" }, [
+      h("tr", { className: "matrix-row muted error-row", dataset: { exchangeId: meta.id } }, [
         h("td", {}, [
           h("div", { className: "venue-cell" }, [
             h("div", { className: "venue-top" }, [
@@ -509,9 +671,22 @@ function buildRow(meta) {
             h("span", { className: "venue-contract", textContent: "拉取异常（不阻塞其余平台）" }),
           ]),
         ]),
-        h("td", { colSpan: 4, className: "neg" }, [res.error || "接口异常"]),
+        h("td", { colSpan: 4 }, errChildren),
         h("td", {}, [h("span", { className: "badge badge-err", textContent: "请求失败" })]),
-        h("td", { className: "num dim" }, ["—"]),
+        h("td", { className: "num" }, [
+          h("button", {
+            type: "button",
+            className: "btn btn-retry",
+            disabled: isRetrying,
+            dataset: { retryId: meta.id },
+            "aria-label": `重试 ${meta.name}`,
+            textContent: isRetrying ? "重试中…" : "重试",
+            onClick: (e) => {
+              e.stopPropagation();
+              retryExchange(meta.id);
+            },
+          }),
+        ]),
       ]),
     ];
   }
@@ -530,34 +705,39 @@ function buildRow(meta) {
     contractLine.appendChild(h("span", { className: "mult-tag", textContent: `×${res.multiplier}` }));
   }
 
-  const weightFill = h("div", {
-    className: "weight-bar-fill",
-    style: `width:${Math.max(0, Math.min(100, 100 - pred.wRemPct)).toFixed(1)}%`,
-  });
+  let capRole = "neutral";
+  let floorRole = "neutral";
+  if (!pred.isLocked) {
+    const hasCapDist = Number.isFinite(pred.deltaToCap);
+    const hasFloorDist = Number.isFinite(pred.deltaToFloor);
+    if (hasCapDist && hasFloorDist) {
+      const distCap = Math.abs(pred.deltaToCap);
+      const distFloor = Math.abs(pred.deltaToFloor);
+      if (Math.abs(distCap - distFloor) >= 1e-9) {
+        capRole = distCap < distFloor ? "primary" : "secondary";
+        floorRole = distFloor < distCap ? "primary" : "secondary";
+      }
+    } else if (hasCapDist) {
+      capRole = "primary";
+      floorRole = "secondary";
+    } else if (hasFloorDist) {
+      capRole = "secondary";
+      floorRole = "primary";
+    }
+  }
 
   const capLine = pred.isLocked
     ? h("div", { className: "thresh-line dim", textContent: "正满: 已锁定" })
-    : h("div", { className: "thresh-line" }, [
-        h("span", { className: "pos", textContent: `正 ${fmtPct(pred.pCap, 2)}` }),
-        h("span", {
-          className: "thresh-diff",
-          textContent: `(差 ${fmtPct(pred.deltaToCap, 2)})`,
-        }),
-      ]);
+    : buildThreshLine({ side: "cap", label: "正", value: pred.pCap, delta: pred.deltaToCap, role: capRole });
   const floorLine = pred.isLocked
     ? h("div", { className: "thresh-line dim", textContent: "负满: 已锁定" })
-    : h("div", { className: "thresh-line" }, [
-        h("span", { className: "neg", textContent: `负 ${fmtPct(pred.pFloor, 2)}` }),
-        h("span", {
-          className: "thresh-diff",
-          textContent: `(差 ${fmtPct(pred.deltaToFloor, 2)})`,
-        }),
-      ]);
+    : buildThreshLine({ side: "floor", label: "负", value: pred.pFloor, delta: pred.deltaToFloor, role: floorRole });
 
   const row = h(
     "tr",
     {
       className: `matrix-row clickable${isExpanded ? " expanded" : ""}`,
+      dataset: { exchangeId: meta.id },
       onClick: () => {
         if (state.expanded.has(meta.id)) {
           state.expanded.delete(meta.id);
@@ -587,11 +767,7 @@ function buildRow(meta) {
             textContent: fmtCountdown(res.tEndMs),
           }),
         ]),
-        h("div", {
-          className: "cell-sub",
-          textContent: `剩余权重 ${pred.wRemPct.toFixed(1)}% (${pred.k}/${pred.M})`,
-        }),
-        h("div", { className: "weight-bar-wrap" }, [weightFill]),
+        buildDualProgress(res, pred),
       ]),
       h("td", { className: "num" }, [
         h("div", { className: "cell-primary pos", textContent: fmtPct(res.fMax, 3) }),
@@ -660,6 +836,7 @@ async function runSearch(rawSymbol, { silent = false } = {}) {
   renderChips();
 
   const seq = ++state.requestSeq;
+  state.retrying.clear();
   if (changed || !silent) {
     if (changed) state.expanded.clear();
     if (!silent) {
@@ -735,6 +912,26 @@ function bindEvents() {
     runSearch(state.symbol, { silent: true });
   });
 
+  if (el.themeToggle) {
+    el.themeToggle.addEventListener("click", () => {
+      const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+      applyTheme(current === "light" ? "dark" : "light", true);
+    });
+  }
+
+  try {
+    const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)");
+    if (mq && typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", (ev) => {
+        if (!getStoredTheme()) {
+          applyTheme(ev.matches ? "light" : "dark", false);
+        }
+      });
+    }
+  } catch {
+    // ignore matchMedia listener errors
+  }
+
   el.autoToggle.addEventListener("change", () => {
     state.autoRefresh = el.autoToggle.checked;
     syncAutoRefresh();
@@ -774,6 +971,7 @@ function bindEvents() {
 }
 
 function init() {
+  applyTheme(document.documentElement.dataset.theme || getStoredTheme() || getSystemTheme(), false);
   bindEvents();
   const params = new URLSearchParams(window.location.search);
   const urlSym = normalizeBaseSymbol(params.get("symbol"));

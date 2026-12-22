@@ -99,14 +99,14 @@ export function renderPremiumSvg({
     const val = yMin + ((yMax - yMin) * i) / 4;
     const y = yOf(val);
     gridTicks.push(
-      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="#1b2638" stroke-width="1" />` +
-        `<text x="${padL - 7}" y="${(y + 3.5).toFixed(1)}" fill="#64748b" font-size="10" font-family="ui-monospace, Menlo, monospace" text-anchor="end">${escapeAttr(fmtPctShort(val))}</text>`
+      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="var(--svg-grid)" stroke-width="1" />` +
+        `<text x="${padL - 7}" y="${(y + 3.5).toFixed(1)}" fill="var(--svg-text)" font-size="10" font-family="ui-monospace, Menlo, monospace" text-anchor="end">${escapeAttr(fmtPctShort(val))}</text>`
     );
   }
 
   // Zero axis
   const yZero = yOf(0);
-  const zeroLine = `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${padL + plotW}" y2="${yZero.toFixed(1)}" stroke="#475569" stroke-width="1.2" stroke-dasharray="2,2" />`;
+  const zeroLine = `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${padL + plotW}" y2="${yZero.toFixed(1)}" stroke="var(--svg-zero)" stroke-width="1.2" stroke-dasharray="2,2" />`;
 
   // Critical lines or pinned edge badges
   const extras = [];
@@ -127,16 +127,16 @@ export function renderPremiumSvg({
       );
     }
   };
-  drawThreshold(pBarUpper, "正满线", "#22c55e", true);
-  drawThreshold(pBarLower, "负满线", "#f43f5e", false);
+  drawThreshold(pBarUpper, "正满线", "var(--pos)", true);
+  drawThreshold(pBarLower, "负满线", "var(--neg)", false);
 
   // Average past line
   let avgLine = "";
   if (Number.isFinite(pBarPast) && pBarPast >= yMin && pBarPast <= yMax) {
     const yp = yOf(pBarPast);
     avgLine =
-      `<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${padL + plotW}" y2="${yp.toFixed(1)}" stroke="#f59e0b" stroke-width="1" stroke-dasharray="3,3" opacity="0.85" />` +
-      `<text x="${padL + plotW + 6}" y="${(yp + 3.5).toFixed(1)}" fill="#fbbf24" font-size="9.5" font-family="ui-monospace, Menlo, monospace">均值 ${escapeAttr(fmtPctShort(pBarPast))}</text>`;
+      `<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${padL + plotW}" y2="${yp.toFixed(1)}" stroke="var(--amber)" stroke-width="1" stroke-dasharray="3,3" opacity="0.85" />` +
+      `<text x="${padL + plotW + 6}" y="${(yp + 3.5).toFixed(1)}" fill="var(--warn)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">均值 ${escapeAttr(fmtPctShort(pBarPast))}</text>`;
   }
 
   // Curve path
@@ -151,37 +151,37 @@ export function renderPremiumSvg({
     if (isHyperliquid) {
       // Dashed segment for reverse-solved HL SMA -> current live premium
       curveMarkup =
-        `<path d="${lineD}" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5,3" />` +
-        `<circle cx="${xOf(firstPt.ts).toFixed(1)}" cy="${yOf(firstPt.p).toFixed(1)}" r="3.5" fill="#f59e0b" />` +
-        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="4" fill="#38bdf8" stroke="#070b11" stroke-width="1.5" />` +
-        `<text x="${xOf(firstPt.ts) + 6}" y="${Math.max(padT + 11, yOf(firstPt.p) - 6).toFixed(1)}" fill="#fcd34d" font-size="9.5" font-family="ui-monospace, Menlo, monospace">反推均值</text>` +
-        `<text x="${Math.min(padL + plotW - 44, xOf(lastPt.ts) - 18)}" y="${Math.max(padT + 11, yOf(lastPt.p) - 7).toFixed(1)}" fill="#7dd3fc" font-size="9.5" font-family="ui-monospace, Menlo, monospace">当前</text>`;
+        `<path d="${lineD}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5,3" />` +
+        `<circle cx="${xOf(firstPt.ts).toFixed(1)}" cy="${yOf(firstPt.p).toFixed(1)}" r="3.5" fill="var(--amber)" />` +
+        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />` +
+        `<text x="${xOf(firstPt.ts) + 6}" y="${Math.max(padT + 11, yOf(firstPt.p) - 6).toFixed(1)}" fill="var(--amber-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">反推均值</text>` +
+        `<text x="${Math.min(padL + plotW - 44, xOf(lastPt.ts) - 18)}" y="${Math.max(padT + 11, yOf(lastPt.p) - 7).toFixed(1)}" fill="var(--accent-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">当前</text>`;
     } else {
       curveMarkup =
         `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">` +
-        `<stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>` +
-        `<stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>` +
+        `<stop offset="0%" style="stop-color:var(--accent);stop-opacity:0.24" />` +
+        `<stop offset="100%" style="stop-color:var(--accent);stop-opacity:0.02" />` +
         `</linearGradient></defs>` +
         `<path d="${areaD}" fill="url(#${gradId})" />` +
-        `<path d="${lineD}" fill="none" stroke="#38bdf8" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" />` +
-        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="3.4" fill="#38bdf8" stroke="#070b11" stroke-width="1.5" />`;
+        `<path d="${lineD}" fill="none" stroke="var(--accent)" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" />` +
+        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="3.4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />`;
     }
   } else if (valid.length === 1) {
     const pt = valid[0];
-    curveMarkup = `<circle cx="${xOf(pt.ts).toFixed(1)}" cy="${yOf(pt.p).toFixed(1)}" r="4" fill="#38bdf8" />`;
+    curveMarkup = `<circle cx="${xOf(pt.ts).toFixed(1)}" cy="${yOf(pt.p).toFixed(1)}" r="4" fill="var(--accent)" />`;
   } else {
-    curveMarkup = `<text x="${padL + plotW / 2}" y="${padT + plotH / 2}" fill="#64748b" font-size="12" text-anchor="middle">本周期暂无分钟 K 线样本</text>`;
+    curveMarkup = `<text x="${padL + plotW / 2}" y="${padT + plotH / 2}" fill="var(--svg-text)" font-size="12" text-anchor="middle">本周期暂无分钟 K 线样本</text>`;
   }
 
   // X axis labels
   const xMid = (xStart + xEnd) / 2;
   const xAxis =
-    `<text x="${padL}" y="${H - 8}" fill="#64748b" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="start">${escapeAttr(formatClock(xStart))}</text>` +
-    `<text x="${padL + plotW / 2}" y="${H - 8}" fill="#64748b" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="middle">${escapeAttr(formatClock(xMid))}</text>` +
-    `<text x="${padL + plotW}" y="${H - 8}" fill="#64748b" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="end">${escapeAttr(formatClock(xEnd))} (结算)</text>`;
+    `<text x="${padL}" y="${H - 8}" fill="var(--svg-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="start">${escapeAttr(formatClock(xStart))}</text>` +
+    `<text x="${padL + plotW / 2}" y="${H - 8}" fill="var(--svg-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="middle">${escapeAttr(formatClock(xMid))}</text>` +
+    `<text x="${padL + plotW}" y="${H - 8}" fill="var(--svg-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="end">${escapeAttr(formatClock(xEnd))} (结算)</text>`;
 
   // Border box around plot area
-  const plotBox = `<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="#1e293b" stroke-width="1" />`;
+  const plotBox = `<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="var(--svg-border)" stroke-width="1" />`;
 
   return `<svg class="svg-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="本周期溢价曲线与满费率临界线">${gridTicks.join("")}${plotBox}${zeroLine}${avgLine}${extras.join("")}${curveMarkup}${xAxis}</svg>`;
 }

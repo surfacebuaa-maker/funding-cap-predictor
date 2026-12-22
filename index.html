@@ -5,9 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Funding Cap Predictor · 7 所资金费率满费率预测器</title>
   <meta name="description" content="实时追踪 Binance、Bybit、Aster、OKX、Gate、Bitget、Hyperliquid 资金费率满费率状态，基于 1m TWAP 与等权 SMA 反解剩余周期临界溢价。" />
-  <meta name="theme-color" content="#0a0e14" />
+  <meta name="theme-color" content="#070b11" id="meta-theme-color" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230284c7'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' font-family='monospace' font-weight='700' font-size='28' fill='white'%3EFC%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="./styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fcp_theme_v1");
+        var theme = saved === "light" || saved === "dark"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", theme === "light" ? "#f1f5f9" : "#070b11");
+      } catch (e) {
+        document.documentElement.dataset.theme = "dark";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css?v=20261222-1" />
 </head>
 <body>
   <div class="app-shell">
@@ -20,6 +35,10 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <button type="button" id="theme-toggle" class="btn theme-toggle" aria-label="切换到白天模式" aria-pressed="false" title="切换白天/黑夜模式">
+          <span class="theme-icon" id="theme-icon" aria-hidden="true">☀️</span>
+          <span class="theme-label" id="theme-label">白天</span>
+        </button>
         <label class="toggle-chip" for="auto-refresh-toggle" title="开启后每 30 秒自动拉取 7 所最新数据">
           <input type="checkbox" id="auto-refresh-toggle" />
           <span class="toggle-track"></span>
@@ -134,7 +153,7 @@
           <thead>
             <tr>
               <th>平台 / 合约 / 精度</th>
-              <th>周期 / 倒计时 / 剩余权重</th>
+              <th>周期 / 倒计时 / 时间·权重进度</th>
               <th class="num">费率上下限</th>
               <th class="num">当前溢价 / 已累计均值</th>
               <th class="num">平台显示 vs 我方预测</th>
@@ -158,6 +177,6 @@
     </footer>
   </div>
 
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=20261222-1"></script>
 </body>
 </html>

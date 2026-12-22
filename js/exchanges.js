@@ -42,22 +42,37 @@ function roundToMinuteMs(ms) {
 }
 
 async function fetchJson(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const { stage = "", ...fetchOptions } = options || {};
+  const prefix = stage ? `[${stage}] ` : "";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(url, {
-      ...options,
+      ...fetchOptions,
       signal: controller.signal,
     });
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
+      const err = new Error(`${prefix}HTTP ${resp.status}`);
+      err.httpStatus = resp.status;
+      err.stage = stage;
+      throw err;
     }
     return await resp.json();
   } catch (err) {
-    if (err && err.name === "AbortError") {
-      throw new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`);
+    if (err && err.stage === stage && err.httpStatus) {
+      throw err;
     }
-    throw err;
+    if (err && err.name === "AbortError") {
+      const timeoutErr = new Error(`${prefix}请求超时 (${Math.round(timeoutMs / 1000)}s)`);
+      timeoutErr.stage = stage;
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    const rawMsg = err?.message ? String(err.message) : "网络请求失败";
+    const wrapped = new Error(prefix && !rawMsg.startsWith("[") ? `${prefix}${rawMsg}` : rawMsg);
+    wrapped.stage = stage;
+    wrapped.cause = err;
+    throw wrapped;
   } finally {
     clearTimeout(timer);
   }
@@ -167,8 +182,8 @@ function baseResult(meta, extra) {
 async function getBinanceCatalog() {
   return getCached("binance", CATALOG_TTL_MS, async () => {
     const [ei, fi] = await Promise.all([
-      fetchJson("https://fapi.binance.com/fapi/v1/exchangeInfo"),
-      fetchJson("https://fapi.binance.com/fapi/v1/fundingInfo"),
+      fetchJson("https://fapi.binance.com/fapi/v1/exchangeInfo", { stage: "exchangeInfo" }),
+      fetchJson("https://fapi.binance.com/fapi/v1/fundingInfo", { stage: "fundingInfo" }),
     ]);
     const fiMap = new Map();
     if (Array.isArray(fi)) {
@@ -203,7 +218,7 @@ async function fetchBinance(base) {
   const fMax = fi ? toNum(fi.adjustedFundingRateCap, 0.02) : 0.02;
   const fMin = fi ? toNum(fi.adjustedFundingRateFloor, -0.02) : -0.02;
 
-  const pi = await fetchJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`);
+  const pi = await fetchJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`, { stage: "premiumIndex" });
   const nextFundingTime = toNum(pi.nextFundingTime);
   const interest8h = toNum(pi.interestRate, DEFAULT_INTEREST_8H);
   const displayFundingRate = toNum(pi.lastFundingRate);
@@ -211,7 +226,8 @@ async function fetchBinance(base) {
   const tStartMs = tEndMs - intervalHours * 3600000;
 
   const kl = await fetchJson(
-    `https://fapi.binance.com/fapi/v1/premiumIndexKlines?symbol=${encodeURIComponent(symbol)}&interval=1m&startTime=${tStartMs}&limit=1000`
+    `https://fapi.binance.com/fapi/v1/premiumIndexKlines?symbol=${encodeURIComponent(symbol)}&interval=1m&startTime=${tStartMs}&limit=1000`,
+    { stage: "premiumIndexKlines" }
   );
   const samples = (Array.isArray(kl) ? kl : [])
     .map((row) => ({ ts: roundToMinuteMs(toNum(row[0])), p: toNum(row[4]) }))
@@ -254,9 +270,9 @@ async function getBybitCatalog() {
       const url =
         `https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000` +
         (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
-      const res = await fetchJson(url);
+      const res = await fetchJson(url, { stage: "instruments-info" });
       if (res.retCode !== 0) {
-        throw new Error(res.retMsg || "Bybit instruments-info error");
+        throw new Error(`[instruments-info] ${res.retMsg || "Bybit instruments-info error"}`);
       }
       const list = res.result?.list || [];
       for (const item of list) {
@@ -284,10 +300,11 @@ async function fetchBybit(base) {
   const fMin = toNum(inst.lowerFundingRate, -0.02);
 
   const tkRes = await fetchJson(
-    `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`
+    `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`,
+    { stage: "tickers" }
   );
   if (tkRes.retCode !== 0 || !tkRes.result?.list?.length) {
-    throw new Error(tkRes.retMsg || "Bybit ticker empty");
+    throw new Error(`[tickers] ${tkRes.retMsg || "Bybit ticker empty"}`);
   }
   const tk = tkRes.result.list[0];
   const displayFundingRate = toNum(tk.fundingRate);
@@ -295,10 +312,11 @@ async function fetchBybit(base) {
   const tStartMs = tEndMs - intervalHours * 3600000;
 
   const klRes = await fetchJson(
-    `https://api.bybit.com/v5/market/premium-index-price-kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=1&start=${tStartMs}&limit=1000`
+    `https://api.bybit.com/v5/market/premium-index-price-kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=1&start=${tStartMs}&limit=1000`,
+    { stage: "premium-index-price-kline" }
   );
   if (klRes.retCode !== 0) {
-    throw new Error(klRes.retMsg || "Bybit kline error");
+    throw new Error(`[premium-index-price-kline] ${klRes.retMsg || "Bybit kline error"}`);
   }
   // Critical: Bybit returns descending order; sort ascending by timestamp.
   const rows = (klRes.result?.list || []).slice().sort((a, b) => toNum(a[0]) - toNum(b[0]));
@@ -337,8 +355,8 @@ async function fetchBybit(base) {
 async function getAsterCatalog() {
   return getCached("aster", CATALOG_TTL_MS, async () => {
     const [fi, ei] = await Promise.all([
-      fetchJson("https://fapi.asterdex.com/fapi/v1/fundingInfo"),
-      fetchJson("https://fapi.asterdex.com/fapi/v1/exchangeInfo").catch(() => ({ symbols: [] })),
+      fetchJson("https://fapi.asterdex.com/fapi/v1/fundingInfo", { stage: "fundingInfo" }),
+      fetchJson("https://fapi.asterdex.com/fapi/v1/exchangeInfo", { stage: "exchangeInfo" }).catch(() => ({ symbols: [] })),
     ]);
     const map = new Map();
     const tradingSet = new Set();
@@ -375,7 +393,7 @@ async function fetchAster(base) {
   const fMax = fi ? toNum(fi.fundingFeeCap ?? fi.adjustedFundingRateCap, 0.02) : 0.02;
   const fMin = fi ? toNum(fi.fundingFeeFloor ?? fi.adjustedFundingRateFloor, -0.02) : -0.02;
 
-  const pi = await fetchJson(`https://fapi.asterdex.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`);
+  const pi = await fetchJson(`https://fapi.asterdex.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`, { stage: "premiumIndex" });
   const nextFundingTime = toNum(pi.nextFundingTime);
   const interest8h = toNum(pi.interestRate, fi ? toNum(fi.interestRate, DEFAULT_INTEREST_8H) : DEFAULT_INTEREST_8H);
   const displayFundingRate = toNum(pi.lastFundingRate);
@@ -383,7 +401,8 @@ async function fetchAster(base) {
   const tStartMs = tEndMs - intervalHours * 3600000;
 
   const kl = await fetchJson(
-    `https://fapi.asterdex.com/fapi/v1/premiumIndexKlines?symbol=${encodeURIComponent(symbol)}&interval=1m&startTime=${tStartMs}&limit=1000`
+    `https://fapi.asterdex.com/fapi/v1/premiumIndexKlines?symbol=${encodeURIComponent(symbol)}&interval=1m&startTime=${tStartMs}&limit=1000`,
+    { stage: "premiumIndexKlines" }
   );
   const samples = (Array.isArray(kl) ? kl : [])
     .map((row) => ({ ts: roundToMinuteMs(toNum(row[0])), p: toNum(row[4]) }))
@@ -417,12 +436,24 @@ async function fetchAster(base) {
   });
 }
 
-// 4. OKX (Tier 2 Mark-Index proxy; index-candles instId has NO -SWAP!)
+// 4. OKX (Tier 2 Mark-Index proxy; direct funding-rate first, instruments fallback only on miss)
+function isOkxMissingInstrument(res) {
+  if (!res || typeof res !== "object") return false;
+  if (res.code === "0") {
+    return !Array.isArray(res.data) || res.data.length === 0;
+  }
+  if (res.code === "51001") return true;
+  const msg = String(res.msg || "");
+  return /doesn't exist|not exist|not found/i.test(msg);
+}
+
 async function getOkxCatalog() {
   return getCached("okx", CATALOG_TTL_MS, async () => {
-    const res = await fetchJson("https://www.okx.com/api/v5/public/instruments?instType=SWAP");
+    const res = await fetchJson("https://www.okx.com/api/v5/public/instruments?instType=SWAP", {
+      stage: "instruments",
+    });
     if (res.code !== "0") {
-      throw new Error(res.msg || "OKX instruments error");
+      throw new Error(`[instruments] ${res.msg || `OKX instruments error (${res.code})`}`);
     }
     const map = new Map();
     for (const item of res.data || []) {
@@ -435,15 +466,16 @@ async function getOkxCatalog() {
 }
 
 async function fetchOkxCandlesPaginated(endpoint, instId, tStartMs, maxPages = 3) {
+  const stage = endpoint === "mark-price-candles" ? "mark-candles" : "index-candles";
   const out = new Map();
   let after = "";
   for (let page = 0; page < maxPages; page++) {
     const url =
       `https://www.okx.com/api/v5/market/${endpoint}?instId=${encodeURIComponent(instId)}&bar=1m&limit=300` +
       (after ? `&after=${encodeURIComponent(after)}` : "");
-    const res = await fetchJson(url);
+    const res = await fetchJson(url, { stage });
     if (res.code !== "0") {
-      throw new Error(res.msg || `OKX ${endpoint} error`);
+      throw new Error(`[${stage}] ${res.msg || `OKX ${endpoint} error (${res.code})`}`);
     }
     const rows = res.data || [];
     if (rows.length === 0) break;
@@ -464,25 +496,45 @@ async function fetchOkxCandlesPaginated(endpoint, instId, tStartMs, maxPages = 3
 
 async function fetchOkx(base) {
   const meta = EXCHANGE_ORDER[3];
-  const catalog = await getOkxCatalog();
-  const candidates = MULTIPLIERS.map((m) => ({
-    symbol: `${m}${base}-USDT-SWAP`,
-    multiplier: m || "1",
-  }));
-  const match = pickFromMap(catalog, candidates);
-  if (!match) {
-    return baseResult(meta, { status: "unlisted" });
-  }
-  const { symbol: instId, multiplier } = match;
-  const indexId = instId.replace(/-SWAP$/, "");
+  const directInstId = `${base}-USDT-SWAP`;
+  let instId = directInstId;
+  let multiplier = "1";
+  let fr = null;
 
-  const frRes = await fetchJson(
-    `https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`
+  // Fast path: query funding-rate directly to avoid downloading the ~615KB instruments catalog.
+  const directRes = await fetchJson(
+    `https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(directInstId)}`,
+    { stage: "funding-rate" }
   );
-  if (frRes.code !== "0" || !frRes.data?.length) {
-    throw new Error(frRes.msg || "OKX funding-rate empty");
+  if (directRes && directRes.code === "0" && Array.isArray(directRes.data) && directRes.data.length > 0) {
+    fr = directRes.data[0];
+  } else if (isOkxMissingInstrument(directRes)) {
+    // Only fall back to full instruments table when direct lookup confirms miss/empty.
+    const catalog = await getOkxCatalog();
+    const candidates = MULTIPLIERS.map((m) => ({
+      symbol: `${m}${base}-USDT-SWAP`,
+      multiplier: m || "1",
+    }));
+    const match = pickFromMap(catalog, candidates);
+    if (!match) {
+      return baseResult(meta, { status: "unlisted" });
+    }
+    instId = match.symbol;
+    multiplier = match.multiplier;
+    const frRes = await fetchJson(
+      `https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
+      { stage: "funding-rate" }
+    );
+    if (frRes.code !== "0" || !frRes.data?.length) {
+      throw new Error(`[funding-rate] ${frRes.msg || "OKX funding-rate empty"}`);
+    }
+    fr = frRes.data[0];
+  } else {
+    const code = directRes?.code ?? "unknown";
+    throw new Error(`[funding-rate] ${directRes?.msg || `OKX funding-rate error (code ${code})`}`);
   }
-  const fr = frRes.data[0];
+
+  const indexId = instId.replace(/-SWAP$/, "");
   const fundingTime = toNum(fr.fundingTime);
   const nextFundingTime = toNum(fr.nextFundingTime);
   const prevFundingTime = toNum(fr.prevFundingTime);
@@ -545,7 +597,7 @@ async function fetchOkx(base) {
 // 5. Gate (Tier 2 Mark-Index proxy; interest_rate is DAILY -> /3!)
 async function getGateCatalog() {
   return getCached("gate", CATALOG_TTL_MS, async () => {
-    const list = await fetchJson("https://api.gateio.ws/api/v4/futures/usdt/contracts");
+    const list = await fetchJson("https://api.gateio.ws/api/v4/futures/usdt/contracts", { stage: "contracts" });
     const map = new Map();
     for (const item of Array.isArray(list) ? list : []) {
       if (item.status === "trading" && !item.in_delisting && item.name.endsWith("_USDT")) {
@@ -568,7 +620,7 @@ async function fetchGate(base) {
     return baseResult(meta, { status: "unlisted" });
   }
   const { symbol: pair, multiplier } = match;
-  const ct = await fetchJson(`https://api.gateio.ws/api/v4/futures/usdt/contracts/${encodeURIComponent(pair)}`);
+  const ct = await fetchJson(`https://api.gateio.ws/api/v4/futures/usdt/contracts/${encodeURIComponent(pair)}`, { stage: "contract-detail" });
   const intervalHours = toNum(ct.funding_interval, 28800) / 3600;
   const tEndMs = roundToMinuteMs(toNum(ct.funding_next_apply) * 1000);
   const tStartMs = tEndMs - intervalHours * 3600000;
@@ -579,10 +631,12 @@ async function fetchGate(base) {
   const toSec = Math.floor(Date.now() / 1000);
   const [markRows, indexRows] = await Promise.all([
     fetchJson(
-      `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=mark_${encodeURIComponent(pair)}&interval=1m&from=${fromSec}&to=${toSec}`
+      `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=mark_${encodeURIComponent(pair)}&interval=1m&from=${fromSec}&to=${toSec}`,
+      { stage: "mark-candles" }
     ),
     fetchJson(
-      `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=index_${encodeURIComponent(pair)}&interval=1m&from=${fromSec}&to=${toSec}`
+      `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=index_${encodeURIComponent(pair)}&interval=1m&from=${fromSec}&to=${toSec}`,
+      { stage: "index-candles" }
     ),
   ]);
 
@@ -643,9 +697,9 @@ async function fetchGate(base) {
 // 6. Bitget (Tier 2 Mark-Index proxy; history-*-candles max 200 per page)
 async function getBitgetCatalog() {
   return getCached("bitget", CATALOG_TTL_MS, async () => {
-    const res = await fetchJson("https://api.bitget.com/api/v2/mix/market/contracts?productType=USDT-FUTURES");
+    const res = await fetchJson("https://api.bitget.com/api/v2/mix/market/contracts?productType=USDT-FUTURES", { stage: "contracts" });
     if (res.code !== "00000") {
-      throw new Error(res.msg || "Bitget contracts error");
+      throw new Error(`[contracts] ${res.msg || "Bitget contracts error"}`);
     }
     const map = new Map();
     for (const item of res.data || []) {
@@ -658,13 +712,14 @@ async function getBitgetCatalog() {
 }
 
 async function fetchBitgetCandlesPaginated(endpoint, symbol, tStartMs, maxPages = 3) {
+  const stage = endpoint === "history-mark-candles" ? "mark-candles" : "index-candles";
   const out = new Map();
   let endTime = Date.now() + 60000;
   for (let page = 0; page < maxPages; page++) {
     const url = `https://api.bitget.com/api/v2/mix/market/${endpoint}?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES&granularity=1m&limit=200&endTime=${Math.floor(endTime)}`;
-    const res = await fetchJson(url);
+    const res = await fetchJson(url, { stage });
     if (res.code !== "00000") {
-      throw new Error(res.msg || `Bitget ${endpoint} error`);
+      throw new Error(`[${stage}] ${res.msg || `Bitget ${endpoint} error`}`);
     }
     const rows = res.data || [];
     if (rows.length === 0) break;
@@ -693,14 +748,14 @@ async function fetchBitget(base) {
   const { symbol, multiplier, meta: ct } = match;
 
   const [frRes, tkRes] = await Promise.all([
-    fetchJson(`https://api.bitget.com/api/v2/mix/market/current-fund-rate?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES`),
-    fetchJson(`https://api.bitget.com/api/v2/mix/market/ticker?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES`),
+    fetchJson(`https://api.bitget.com/api/v2/mix/market/current-fund-rate?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES`, { stage: "current-fund-rate" }),
+    fetchJson(`https://api.bitget.com/api/v2/mix/market/ticker?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES`, { stage: "ticker" }),
   ]);
   if (frRes.code !== "00000" || !frRes.data?.length) {
-    throw new Error(frRes.msg || "Bitget current-fund-rate empty");
+    throw new Error(`[current-fund-rate] ${frRes.msg || "Bitget current-fund-rate empty"}`);
   }
   if (tkRes.code !== "00000" || !tkRes.data?.length) {
-    throw new Error(tkRes.msg || "Bitget ticker empty");
+    throw new Error(`[ticker] ${tkRes.msg || "Bitget ticker empty"}`);
   }
 
   const fr = frRes.data[0];
@@ -761,6 +816,7 @@ async function fetchBitget(base) {
 async function getHyperliquidSnapshot() {
   return getCached("hl", HL_TTL_MS, async () => {
     const data = await fetchJson("https://api.hyperliquid.xyz/info", {
+      stage: "metaAndAssetCtxs",
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ type: "metaAndAssetCtxs" }),
