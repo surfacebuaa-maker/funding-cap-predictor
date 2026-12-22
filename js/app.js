@@ -403,7 +403,7 @@ function buildDrawerRow(res, pred) {
 
   const paramItems = [
     ["总样本 M / 已采集 k", `${pred.M} / ${pred.k}`],
-    ["权重比 W_rem / W_tot", `${fmtNum(pred.wRem, 0)} / ${fmtNum(pred.wTot, 0)} (${pred.wRemPct.toFixed(1)}%)`],
+    ["W_rem / W_tot", `${fmtNum(pred.wRem, 0)}/${fmtNum(pred.wTot, 0)} (${pred.wRemPct.toFixed(1)}%)`],
     ["累计加权和 S_past", Number.isFinite(pred.sPast) ? pred.sPast.toFixed(6) : "—"],
     ["已累计均值 P_bar_past", fmtPct(pred.pBarPast, 4)],
     ["基准利率 I_8h", fmtPct(res.interest8h, 4)],
