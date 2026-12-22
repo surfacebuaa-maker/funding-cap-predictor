@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Funding Cap Predictor · 7 所资金费率满费率预测器</title>
+  <meta name="description" content="实时追踪 Binance、Bybit、Aster、OKX、Gate、Bitget、Hyperliquid 资金费率满费率状态，基于 1m TWAP 与等权 SMA 反解剩余周期临界溢价。" />
+  <meta name="theme-color" content="#0a0e14" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">FC</div>
+        <div>
+          <h1>Funding Cap Predictor</h1>
+          <p class="subtitle">跨 7 大交易所资金费率满费率预测 · 临界溢价反解终端</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <label class="toggle-chip" for="auto-refresh-toggle" title="开启后每 30 秒自动拉取 7 所最新数据">
+          <input type="checkbox" id="auto-refresh-toggle" />
+          <span class="toggle-track"></span>
+          <span class="toggle-label">30s 自动刷新</span>
+        </label>
+        <button type="button" id="refresh-btn" class="btn btn-primary">
+          <span class="btn-dot" id="refresh-dot"></span>
+          <span id="refresh-label">刷新行情</span>
+        </button>
+      </div>
+    </header>
+
+    <section class="control-panel" aria-label="币种搜索与情景推演">
+      <form id="search-form" class="search-row" autocomplete="off">
+        <div class="search-input-wrap">
+          <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8" />
+            <path d="M13.5 13.5L17.5 17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <input
+            id="symbol-input"
+            type="text"
+            inputmode="text"
+            spellcheck="false"
+            placeholder="输入基础币名，如 INIT / BTC / PEPE / TRUMP"
+            aria-label="基础币种符号"
+          />
+          <button type="button" id="clear-input-btn" class="icon-clear" title="清空输入" hidden>&times;</button>
+        </div>
+        <button type="submit" class="btn btn-accent">查询</button>
+      </form>
+
+      <div class="chips-bar">
+        <div class="chip-group">
+          <span class="chip-heading">热门</span>
+          <div id="hot-chips" class="chips-list"></div>
+        </div>
+        <div class="chip-group" id="recent-group" hidden>
+          <span class="chip-heading">最近</span>
+          <div id="recent-chips" class="chips-list"></div>
+        </div>
+      </div>
+
+      <div class="scenario-bar">
+        <div class="scenario-meta">
+          <span class="scenario-title">情景推演 · 假设剩余溢价 (%)</span>
+          <span id="scenario-status" class="scenario-pill">实时模式（各所取当前 P_now）</span>
+        </div>
+        <div class="scenario-controls">
+          <input
+            type="range"
+            id="scenario-slider"
+            min="-10"
+            max="10"
+            step="0.05"
+            value="0"
+            aria-label="假设剩余溢价滑块"
+          />
+          <div class="scenario-number-wrap">
+            <input
+              type="number"
+              id="scenario-input"
+              step="0.01"
+              placeholder="实时"
+              aria-label="假设剩余溢价百分比"
+            />
+            <span class="unit-suffix">%</span>
+          </div>
+          <button type="button" id="scenario-reset" class="btn btn-ghost">重置实时</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="kpi-strip" aria-label="汇总指标">
+      <div class="kpi-card">
+        <span class="kpi-label">当前标的</span>
+        <strong class="kpi-value mono" id="kpi-symbol">—</strong>
+        <span class="kpi-sub" id="kpi-updated">等待查询</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">已命中 / 异常</span>
+        <strong class="kpi-value mono" id="kpi-coverage">0 / 7</strong>
+        <span class="kpi-sub" id="kpi-coverage-sub">并发只读公开接口</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">预计满费率</span>
+        <strong class="kpi-value mono" id="kpi-capped">0</strong>
+        <span class="kpi-sub" id="kpi-capped-sub">正满 0 · 负满 0</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">逼近满 (≥80%)</span>
+        <strong class="kpi-value mono" id="kpi-approaching">0</strong>
+        <span class="kpi-sub" id="kpi-soonest">最近结算 —</span>
+      </div>
+    </section>
+
+    <main class="table-section">
+      <div class="table-header-bar">
+        <div class="table-title-wrap">
+          <h2>交易所预测矩阵</h2>
+          <span class="tier-legend">
+            <span class="tier-dot t1"></span>Tier 1 精确 K 线
+            <span class="tier-dot t2"></span>Tier 2 Mark-Index 代理
+            <span class="tier-dot t3"></span>Tier 3 实时反推
+          </span>
+        </div>
+        <span class="hint-text">点击任意已上架行展开走势 SVG 与公式拆解</span>
+      </div>
+
+      <div class="table-scroll">
+        <table class="matrix-table">
+          <thead>
+            <tr>
+              <th>平台 / 合约 / 精度</th>
+              <th>周期 / 倒计时 / 剩余权重</th>
+              <th class="num">费率上下限</th>
+              <th class="num">当前溢价 / 已累计均值</th>
+              <th class="num">平台显示 vs 我方预测</th>
+              <th>状态</th>
+              <th class="num">正满 / 负满临界溢价</th>
+            </tr>
+          </thead>
+          <tbody id="matrix-body"></tbody>
+        </table>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <p>
+        算法说明：6 所采用线性时间加权 TWAP（<code>w_i = i</code>），Hyperliquid 采用 5s 等权 SMA（<code>M = 720</code>，硬锁 <code>±0.5%/h</code>）。
+        Binance / Aster 盘中 <code>lastFundingRate</code> 为滚动参考值，本工具严禁反推，严格基于 1m <code>premiumIndexKlines</code> 重算。
+      </p>
+      <p class="footer-meta">
+        纯前端直连各交易所公开行情接口 · 无后端存储 · 数据仅供参考，不构成投资建议
+      </p>
+    </footer>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
