@@ -1,0 +1,46 @@
+name: CI (Offline Tests)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JS module syntax
+        run: |
+          for file in js/*.js; do
+            node --check "$file"
+          done
+
+      - name: Check Python syntax
+        run: python3 -m py_compile scripts/verify_formulas.py tests/test_formulas.py
+
+      - name: Run offline JS/Python formula parity check
+        run: python3 scripts/verify_formulas.py --offline
+
+      - name: Run offline automated test suite
+        run: python3 -m unittest discover -s tests -v

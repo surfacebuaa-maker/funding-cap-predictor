@@ -43,13 +43,21 @@
 ## 本地验证
 
 ```bash
+# 离线公式一致性校验（无需联网，需 macOS jsc 或 node）
+python3 scripts/verify_formulas.py --offline
+
+# 离线自动化测试套件（覆盖 7 所临界溢价反解、边界锁定、TWAP vs 等权、OKX 乘数合约与适配器 Mock）
+python3 -m unittest discover -s tests -v
+
+# 全量校验（含联网 Tier 1 历史回归与 7 所实时探测）
 python3 scripts/verify_formulas.py
 ```
 
-脚本包含：
+脚本与测试包含：
 1. Python 与 `js/math.js` 核心公式一致性校验（误差 `< 1e-12`，需 macOS `jsc` 或 `node`）；
-2. Tier 1（Binance / Bybit / Aster）`1h / 4h / 8h` 已结算历史周期回归误差评估（bp）；
-3. 7 家交易所 `BTC` / `INIT` / `PEPE`（含 `1000PEPEUSDT` / `kPEPE` 乘数映射）及未上架容错实盘探测。
+2. 7 所核心数学与离线适配器单元测试（正常区间、`W_rem=0` 边界锁定、反向极端拉回、线性 TWAP vs 等权 SMA、Bybit 倒序重排、Gate 日利率 `/3`、OKX direct-first / 乘数合约 / `next_period` / 缺口填充、Hyperliquid 死区与封顶）；
+3. Tier 1（Binance / Bybit / Aster）`1h / 4h / 8h` 已结算历史周期回归误差评估（bp）；
+4. 7 家交易所 `BTC` / `INIT` / `PEPE`（含 `1000PEPEUSDT` / `kPEPE` 乘数映射）及未上架容错实盘探测。
 
 ## 免责声明
 
