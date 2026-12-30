@@ -12,7 +12,8 @@ export const HL_BASE_1H = 0.0000125;
 export const HL_SAMPLES = 720;
 export const HL_SAMPLE_SEC = 5;
 export const HL_DEADZONE_EPS = 1e-9;
-export const HL_CAP_EPS = 0.004999;
+export const HL_CAP_TOL = 1e-12;
+export const HL_CAP_EPS = HL_CAP - HL_CAP_TOL;
 export const HL_CAP_PBAR = 0.0405;
 export const HL_DEADZONE_PBAR_LOW = HL_INTEREST_8H - CLAMP_BAND; // -0.0004 (-0.04%)
 export const HL_DEADZONE_PBAR_HIGH = HL_INTEREST_8H + CLAMP_BAND; // +0.0006 (+0.06%)
@@ -29,6 +30,8 @@ export const STATUS_LABELS = {
   approaching_neg: "逼近负满",
   cap_pos_pred: "按当前溢价预计正满",
   cap_neg_pred: "按当前溢价预计负满",
+  cap_pos_pred_sim: "按假设溢价预计正满",
+  cap_neg_pred_sim: "按假设溢价预计负满",
   cap_pos_zero_rem: "剩余溢价归零仍正满",
   cap_neg_zero_rem: "剩余溢价归零仍负满",
   awaiting_settlement: "采样完成，等待结算",
@@ -110,8 +113,69 @@ export function computeFundingFromPbar(
     return null;
   }
   const scale = intervalHours / 8;
-  const raw = (pBar + clamp(interest8h - pBar, -band, band)) * scale;
+  const diff = interest8h - pBar;
+  // Inside the deadzone band, return exact I_8h * (N / 8) to avoid pBar + (I - pBar) FP drift.
+  const eff = Math.abs(diff) <= band ? interest8h : pBar + clamp(diff, -band, band);
+  const raw = eff * scale;
   return clamp(raw, fMin, fMax);
+}
+
+/**
+ * Determine adaptive display decimals for critical premium percentages.
+ * Default 4dp, 6dp when near settlement (unless magnitude is huge), fewer for >=100%/1000%.
+ */
+export function getCriticalDigits(value, nearSettlement = false) {
+  if (!isStrictFinite(value)) return 4;
+  const absPct = Math.abs(value * 100);
+  if (absPct >= 1000) return 1;
+  if (absPct >= 100) return 2;
+  if (nearSettlement) return 6;
+  return 4;
+}
+
+/**
+ * Round a decimal premium ratio into percentage points conservatively:
+ * - side="cap": ceil (rounded/100 >= value) so entering the displayed value always triggers cap
+ * - side="floor": floor (rounded/100 <= value) so entering the displayed value always triggers floor
+ * Eliminates -0 while avoiding spurious bumps on exact IEEE-754 multiples.
+ */
+export function roundCriticalPct(value, side = "cap", digits = 4) {
+  if (!isStrictFinite(value)) return null;
+  const d = Math.max(0, Math.round(digits));
+  const factor = 10 ** d;
+  const scaled = value * 100 * factor;
+  const eps = 1e-12 * Math.max(1, Math.abs(scaled));
+  let roundedScaled = side === "floor"
+    ? Math.floor(scaled + eps)
+    : Math.ceil(scaled - eps);
+  if (side === "floor" && roundedScaled / factor / 100 > value) {
+    roundedScaled -= 1;
+  } else if (side !== "floor" && roundedScaled / factor / 100 < value) {
+    roundedScaled += 1;
+  }
+  const pct = roundedScaled / factor;
+  return Object.is(pct, -0) || pct === 0 ? 0 : pct;
+}
+
+/**
+ * Round a decimal rate outward into percentage points so displayed intervals always contain the center value.
+ */
+export function roundBoundPct(value, side = "low", digits = 5) {
+  if (!isStrictFinite(value)) return null;
+  const d = Math.max(0, Math.round(digits));
+  const factor = 10 ** d;
+  const scaled = value * 100 * factor;
+  const eps = 1e-12 * Math.max(1, Math.abs(scaled));
+  let roundedScaled = side === "high"
+    ? Math.ceil(scaled - eps)
+    : Math.floor(scaled + eps);
+  if (side === "high" && roundedScaled / factor / 100 < value) {
+    roundedScaled += 1;
+  } else if (side !== "high" && roundedScaled / factor / 100 > value) {
+    roundedScaled -= 1;
+  }
+  const pct = roundedScaled / factor;
+  return Object.is(pct, -0) || pct === 0 ? 0 : pct;
 }
 
 /**
@@ -332,7 +396,7 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       ts,
       p,
       closeTimeMs: Number.isFinite(closeTimeMs) ? closeTimeMs : null,
-      confirmed: s.confirmed === undefined ? null : Boolean(s.confirmed),
+      confirmed: s.confirmed === undefined || s.confirmed === null ? null : Boolean(s.confirmed),
     });
   }
   validRaw.sort((a, b) => a.ts - b.ts);
@@ -765,7 +829,7 @@ export function computeHyperliquidState(liveFunding, livePremium, nowMs) {
   let pBarPastHigh = null;
   let pBarPastBoundOp = null; // ">=" when pos-capped, "<=" when neg-capped
 
-  if (Math.abs(f) >= HL_CAP_EPS) {
+  if (Math.abs(f) >= HL_CAP - HL_CAP_TOL) {
     isCapped = true;
     if (f > 0) {
       pBarPast = HL_CAP_PBAR;
@@ -950,6 +1014,8 @@ export function evaluateMarketPrediction(input) {
       pFloorBoundOp: null,
       deltaToCap: null,
       deltaToFloor: null,
+      deltaToCapFromAssumed: null,
+      deltaToFloorFromAssumed: null,
       statusCode: "settled",
       statusLabel: STATUS_LABELS.settled,
       pCapLockHint: false,
@@ -1013,6 +1079,8 @@ export function evaluateMarketPrediction(input) {
       pFloorBoundOp: null,
       deltaToCap: null,
       deltaToFloor: null,
+      deltaToCapFromAssumed: null,
+      deltaToFloorFromAssumed: null,
       statusCode: "expired",
       statusLabel: STATUS_LABELS.expired,
       pCapLockHint: false,
@@ -1077,6 +1145,8 @@ export function evaluateMarketPrediction(input) {
       pFloorBoundOp: null,
       deltaToCap: null,
       deltaToFloor: null,
+      deltaToCapFromAssumed: null,
+      deltaToFloorFromAssumed: null,
       statusCode: "insufficient",
       statusLabel: STATUS_LABELS.insufficient,
       pCapLockHint: false,
@@ -1129,7 +1199,13 @@ export function evaluateMarketPrediction(input) {
     const fLow = pBarLowPred !== null ? computeFundingFromPbar(pBarLowPred, intervalHours, interest8h, fMin, fMax, band) : null;
     const fHigh = pBarHighPred !== null ? computeFundingFromPbar(pBarHighPred, intervalHours, interest8h, fMin, fMax, band) : null;
     if (fLow !== null && fHigh !== null) {
-      fPredRange = [Math.min(fLow, fHigh), Math.max(fLow, fHigh)];
+      let lo = Math.min(fLow, fHigh);
+      let hi = Math.max(fLow, fHigh);
+      if (fPred !== null) {
+        if (fPred < lo) lo = fPred;
+        if (fPred > hi) hi = fPred;
+      }
+      fPredRange = [lo, hi];
     }
     if (canSolveStrictThresholds) {
       const capAtHighPast = solveRequiredRemainingPremium(effectiveWTot, sPastHigh, effectiveWRem, pBarUpper);
@@ -1180,7 +1256,7 @@ export function evaluateMarketPrediction(input) {
         statusLabel = STATUS_LABELS.cap_pos_zero_rem;
       } else {
         statusCode = "cap_pos";
-        statusLabel = STATUS_LABELS.cap_pos_pred;
+        statusLabel = isSimulated ? STATUS_LABELS.cap_pos_pred_sim : STATUS_LABELS.cap_pos_pred;
       }
     } else if (fPred <= fMin + eps) {
       if (zeroStillNegCap && effectiveWRem > 0 && !isProxy && !hasSmallMissing && !hlCapped && !hlDeadzone) {
@@ -1188,7 +1264,7 @@ export function evaluateMarketPrediction(input) {
         statusLabel = STATUS_LABELS.cap_neg_zero_rem;
       } else {
         statusCode = "cap_neg";
-        statusLabel = STATUS_LABELS.cap_neg_pred;
+        statusLabel = isSimulated ? STATUS_LABELS.cap_neg_pred_sim : STATUS_LABELS.cap_neg_pred;
       }
     } else if (fPred >= 0 && fMax > 0 && fPred / fMax >= 0.8) {
       statusCode = "approaching_pos";
@@ -1208,20 +1284,28 @@ export function evaluateMarketPrediction(input) {
   const capHintActive = pCap !== null && pCap < 0 && !hlDeadzone;
   const floorHintActive = pFloor !== null && pFloor > 0 && !hlDeadzone;
 
-  const fmtPctHint = (x) => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(4)}%`;
+  const hintNearSettlement = wRemPct > 0 && wRemPct <= 5;
+  const fmtCritHint = (x, side, boundOp = null) => {
+    const d = getCriticalDigits(x, hintNearSettlement);
+    const roundSide = boundOp === ">=" ? "floor" : boundOp === "<=" ? "cap" : side;
+    const pct = roundCriticalPct(x, roundSide, d);
+    return `${pct > 0 ? "+" : ""}${pct.toFixed(d)}%`;
+  };
   const capHintText = capHintActive
     ? pCapBoundOp
-      ? `保守界限：正满所需剩余平均溢价 ${pCapBoundOp} ${fmtPctHint(pCap)}（不低于 ${fmtPctHint(pCap)} 仍可正满）。`
-      : `剩余平均溢价只要不低于 ${fmtPctHint(pCap)}，仍可正满。`
+      ? `保守界限：正满所需剩余平均溢价 ${pCapBoundOp} ${fmtCritHint(pCap, "cap", pCapBoundOp)}（不低于 ${fmtCritHint(pCap, "cap", pCapBoundOp)} 仍可正满）。`
+      : `剩余平均溢价只要不低于 ${fmtCritHint(pCap, "cap")}，仍可正满。`
     : null;
   const floorHintText = floorHintActive
     ? pFloorBoundOp
-      ? `保守界限：负满所需剩余平均溢价 ${pFloorBoundOp} ${fmtPctHint(pFloor)}（不高于 ${fmtPctHint(pFloor)} 仍可负满）。`
-      : `剩余平均溢价只要不高于 ${fmtPctHint(pFloor)}，仍可负满。`
+      ? `保守界限：负满所需剩余平均溢价 ${pFloorBoundOp} ${fmtCritHint(pFloor, "floor", pFloorBoundOp)}（不高于 ${fmtCritHint(pFloor, "floor", pFloorBoundOp)} 仍可负满）。`
+      : `剩余平均溢价只要不高于 ${fmtCritHint(pFloor, "floor")}，仍可负满。`
     : null;
 
   const deltaToCap = pCap !== null && isStrictFinite(parsedPNow) ? pCap - parsedPNow : null;
   const deltaToFloor = pFloor !== null && isStrictFinite(parsedPNow) ? pFloor - parsedPNow : null;
+  const deltaToCapFromAssumed = isSimulated && pCap !== null ? pCap - usedRemaining : null;
+  const deltaToFloorFromAssumed = isSimulated && pFloor !== null ? pFloor - usedRemaining : null;
 
   return {
     weightMode,
@@ -1264,6 +1348,8 @@ export function evaluateMarketPrediction(input) {
     pFloorBoundOp,
     deltaToCap,
     deltaToFloor,
+    deltaToCapFromAssumed,
+    deltaToFloorFromAssumed,
     statusCode,
     statusLabel,
     pCapLockHint: capHintActive,

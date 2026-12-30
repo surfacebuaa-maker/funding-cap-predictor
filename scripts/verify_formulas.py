@@ -23,7 +23,9 @@ JSC_PATH = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Cu
 CLAMP_BAND = 0.0005
 DEFAULT_I8H = 0.0001
 HL_BASE_1H = 0.0000125
-HL_CAP_EPS = 0.004999
+HL_CAP = 0.005
+HL_CAP_TOL = 1e-12
+HL_CAP_EPS = HL_CAP - HL_CAP_TOL
 HL_DEADZONE_EPS = 1e-9
 HL_CAP_PBAR = 0.0405
 MULTIPLIERS = ("", "1000", "10000", "100000", "1000000")
@@ -116,7 +118,9 @@ def py_funding_from_pbar(
         and band >= 0
     ):
         return None
-    raw = (p_bar + clamp(interest_8h - p_bar, -band, band)) * (interval_hours / 8.0)
+    diff = interest_8h - p_bar
+    eff = interest_8h if abs(diff) <= band else p_bar + clamp(diff, -band, band)
+    raw = eff * (interval_hours / 8.0)
     return clamp(raw, f_min, f_max)
 
 
@@ -183,7 +187,7 @@ def py_hl_state(live_funding: float, live_premium: float, now_ms: int) -> Dict[s
     p_low = None
     p_high = None
 
-    if abs(live_funding) >= HL_CAP_EPS:
+    if abs(live_funding) >= HL_CAP - HL_CAP_TOL:
         is_capped = True
         if live_funding > 0:
             p_bar_past = HL_CAP_PBAR
@@ -575,7 +579,11 @@ def py_eval_prediction(case: Dict[str, Any]) -> Dict[str, Any]:
     if is_hl and hl_deadzone and s_low is not None and s_high is not None:
         fl = py_funding_from_pbar((s_low + w_rem * rem_val) / w_tot, n, i8, f_min, f_max, band)
         fh = py_funding_from_pbar((s_high + w_rem * rem_val) / w_tot, n, i8, f_min, f_max, band)
-        f_range = [min(fl, fh), max(fl, fh)]
+        lo_f, hi_f = min(fl, fh), max(fl, fh)
+        if f_pred is not None:
+            lo_f = min(lo_f, f_pred)
+            hi_f = max(hi_f, f_pred)
+        f_range = [lo_f, hi_f]
         if can_strict:
             c1 = py_solve_remaining(w_tot, s_high, w_rem, p_upper)
             c2 = py_solve_remaining(w_tot, s_low, w_rem, p_upper)
@@ -604,12 +612,12 @@ def py_eval_prediction(case: Dict[str, Any]) -> Dict[str, Any]:
             if z_pos and w_rem > 0 and not is_proxy and not has_small_miss and not hl_capped and not hl_deadzone:
                 sc, sl = "cap_pos_zero_rem", "剩余溢价归零仍正满"
             else:
-                sc, sl = "cap_pos", "按当前溢价预计正满"
+                sc, sl = "cap_pos", ("按假设溢价预计正满" if is_sim else "按当前溢价预计正满")
         elif f_pred <= f_min + eps:
             if z_neg and w_rem > 0 and not is_proxy and not has_small_miss and not hl_capped and not hl_deadzone:
                 sc, sl = "cap_neg_zero_rem", "剩余溢价归零仍负满"
             else:
-                sc, sl = "cap_neg", "按当前溢价预计负满"
+                sc, sl = "cap_neg", ("按假设溢价预计负满" if is_sim else "按当前溢价预计负满")
         elif f_pred >= 0 and f_max > 0 and f_pred / f_max >= 0.8:
             sc, sl = "approaching_pos", "逼近正满"
         elif f_pred < 0 and f_min < 0 and f_pred / f_min >= 0.8:
@@ -621,6 +629,8 @@ def py_eval_prediction(case: Dict[str, Any]) -> Dict[str, Any]:
 
     delta_cap = p_cap - p_now_num if (p_cap is not None and p_now_num is not None) else None
     delta_floor = p_floor - p_now_num if (p_floor is not None and p_now_num is not None) else None
+    delta_cap_sim = p_cap - used if (is_sim and p_cap is not None) else None
+    delta_floor_sim = p_floor - used if (is_sim and p_floor is not None) else None
     return {
         "isSimulated": is_sim,
         "isLocked": sampling_done and not is_proxy and not data_degraded and not is_hl,
@@ -640,6 +650,8 @@ def py_eval_prediction(case: Dict[str, Any]) -> Dict[str, Any]:
         "pFloorBoundOp": flr_bop,
         "deltaToCap": delta_cap,
         "deltaToFloor": delta_floor,
+        "deltaToCapFromAssumed": delta_cap_sim,
+        "deltaToFloorFromAssumed": delta_floor_sim,
         "statusCode": sc,
         "statusLabel": sl,
         "pCapLockHint": p_cap is not None and p_cap < 0 and not hl_deadzone,
@@ -769,7 +781,7 @@ if (typeof print === "function") print(out); else console.log(out);
     for c, js_item in zip(eval_cases, js_data["evalOut"]):
         py_res = py_eval_prediction(c)
         js_res = js_item["res"]
-        for field in ("fPred", "pBarUpper", "pBarLower", "pCap", "pFloor", "deltaToCap", "deltaToFloor"):
+        for field in ("fPred", "pBarUpper", "pBarLower", "pCap", "pFloor", "deltaToCap", "deltaToFloor", "deltaToCapFromAssumed", "deltaToFloorFromAssumed"):
             if field in py_res and field in js_res:
                 max_err = max(max_err, _assert_close_or_none(f"{c['name']}.{field}", py_res[field], js_res[field]))
         for bfield in ("statusCode", "statusLabel", "isLocked", "lockLikelyText"):

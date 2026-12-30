@@ -1,33 +1,43 @@
 // Main UI controller for Funding Cap Predictor (pure DOM, zero dependencies).
 
-import { CLAMP_BAND, evaluateMarketPrediction } from "./math.js?v=20261230-2";
+import {
+  CLAMP_BAND,
+  evaluateMarketPrediction,
+  getCriticalDigits,
+  roundBoundPct,
+  roundCriticalPct,
+} from "./math.js?v=20261230-3";
 import {
   EXCHANGE_ORDER,
   fetchExchange,
   invalidateExchangeCache,
   normalizeBaseSymbol,
-} from "./exchanges.js?v=20261230-2";
-import { renderPremiumSvg } from "./svg.js?v=20261230-2";
+} from "./exchanges.js?v=20261230-3";
+import { renderPremiumSvg } from "./svg.js?v=20261230-3";
 
 const HOT_SYMBOLS = ["INIT", "BTC", "PEPE", "TRUMP", "ETH", "SOL", "DOGE", "ENA"];
 const RECENT_KEY = "fcp_recent_symbols_v1";
 const THEME_KEY = "fcp_theme_v1";
 const MAX_RECENT = 8;
 const AUTO_REFRESH_MS = 30000;
-const EXPIRY_RETRY_DELAYS_MS = [0, 5000, 15000, 30000, 60000];
+const ROLLOVER_RETRY_DELAYS_MS = [0, 5000, 10000, 20000, 30000, 60000];
+const ROLLOVER_LOW_FREQ_RETRY_MS = 60000;
 const OKX_PROXY_HINT = "请确认代理将 www.okx.com 走非受限区节点";
 
 const state = {
   symbol: "",
   loading: false,
   requestSeq: 0,
+  exchangeSeq: new Map(), // id -> monotonic per-exchange fetch sequence
   autoRefresh: false,
   autoTimer: null,
   countdownTimer: null,
   assumedRemaining: null, // decimal ratio (e.g. 0.01 = 1%) or null for live P_now
   results: new Map(), // id -> exchange result object
   retrying: new Set(), // exchange ids currently retrying individually
-  expiredTriggeredFor: new Map(), // id -> { tEndMs, lastAttemptMs, attempts }
+  inFlightExchanges: new Set(), // exchange ids with ANY active fetch (runSearch or retryExchange)
+  rolloverTrackers: new Map(), // id -> { exchangeId, symbol, previousFundingTime, previousIntervalHours, attempts, lastAttemptMs, nextRetryMs, inFlight, completed, exhausted, lastSettled }
+  lastSettledByExchange: new Map(), // id -> { fundingTime, tEndMs, fundingRate, intervalHours }
   expanded: new Set(), // expanded exchange ids
   chartModes: new Map(), // id -> "zoom" | "full"
   lastUpdatedAt: null,
@@ -56,6 +66,7 @@ const el = {
   kpiUpdated: document.getElementById("kpi-updated"),
   kpiCoverage: document.getElementById("kpi-coverage"),
   kpiCoverageSub: document.getElementById("kpi-coverage-sub"),
+  kpiCappedLabel: document.getElementById("kpi-capped-label"),
   kpiCapped: document.getElementById("kpi-capped"),
   kpiCappedSub: document.getElementById("kpi-capped-sub"),
   kpiApproaching: document.getElementById("kpi-approaching"),
@@ -66,8 +77,17 @@ const el = {
 function fmtPct(v, digits = 4, signed = true) {
   if (!Number.isFinite(v)) return "—";
   const pct = v * 100;
-  const sign = signed && pct > 0 ? "+" : "";
-  return `${sign}${pct.toFixed(digits)}%`;
+  const rounded = Number(pct.toFixed(digits));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : pct;
+  const sign = signed && normalized > 0 ? "+" : "";
+  return `${sign}${normalized.toFixed(digits)}%`;
+}
+
+function fmtPctExactNum(pctNum, digits = 4, signed = true) {
+  if (!Number.isFinite(pctNum)) return "—";
+  const normalized = Object.is(pctNum, -0) || pctNum === 0 ? 0 : pctNum;
+  const sign = signed && normalized > 0 ? "+" : "";
+  return `${sign}${normalized.toFixed(digits)}%`;
 }
 
 function fmtPctRange(range, digits = 4) {
@@ -75,6 +95,206 @@ function fmtPctRange(range, digits = 4) {
     return null;
   }
   return `[${fmtPct(range[0], digits)}, ${fmtPct(range[1], digits)}]`;
+}
+
+function fmtRateRangeOutward(center, range, digits = 5) {
+  if (!Array.isArray(range) || range.length !== 2 || !Number.isFinite(range[0]) || !Number.isFinite(range[1])) {
+    return null;
+  }
+  let lo = Math.min(range[0], range[1]);
+  let hi = Math.max(range[0], range[1]);
+  if (Number.isFinite(center)) {
+    if (center < lo) lo = center;
+    if (center > hi) hi = center;
+  }
+  const loPct = roundBoundPct(lo, "low", digits);
+  const hiPct = roundBoundPct(hi, "high", digits);
+  const loStr = fmtPctExactNum(loPct, digits);
+  const hiStr = fmtPctExactNum(hiPct, digits);
+  if (loStr === hiStr) return null; // collapse identical displayed interval to single value
+  return `[${loStr}, ${hiStr}]`;
+}
+
+function isNearSettlement(res, pred) {
+  if (pred && Number.isFinite(pred.wRemPct) && pred.wRemPct > 0 && pred.wRemPct <= 5) return true;
+  if (res && Number.isFinite(res.tEndMs)) {
+    const remMs = res.tEndMs - getEffectiveNowMs(res);
+    if (remMs > 0 && remMs <= 120000) return true;
+  }
+  return false;
+}
+
+function formatCriticalDisplay(v, side, boundOp, nearSettlement = false, forcedDigits = null) {
+  if (!Number.isFinite(v)) return null;
+  const digits = forcedDigits !== null ? forcedDigits : getCriticalDigits(v, nearSettlement);
+  const op = boundOp || (side === "floor" ? "≤" : "≥");
+  // When boundOp is explicitly set (HL capped one-sided conservative bound on unknown true threshold):
+  //   ">=" (real >= v) must floor so real >= displayed; "<=" (real <= v) must ceil so real <= displayed.
+  // When boundOp is null (exact critical value for user scenario entry):
+  //   "cap" must ceil (displayed >= pCap), "floor" must floor (displayed <= pFloor).
+  const roundSide = boundOp === ">="
+    ? "floor"
+    : boundOp === "<="
+      ? "cap"
+      : side === "floor"
+        ? "floor"
+        : "cap";
+  const pct = roundCriticalPct(v, roundSide, digits);
+  return {
+    digits,
+    pct,
+    op,
+    roundSide,
+    text: `${op} ${fmtPctExactNum(pct, digits)}`,
+    fullTitle: `完整精度：${op} ${fmtPct(v, 8)}（保守${roundSide === "floor" ? "向下" : "向上"}取整至 ${digits} 位小数）`,
+  };
+}
+
+function formatCriticalRangeDisplay(range, nearSettlement = false, forcedDigits = null) {
+  if (!Array.isArray(range) || range.length !== 2 || !Number.isFinite(range[0]) || !Number.isFinite(range[1])) {
+    return null;
+  }
+  const lo = Math.min(range[0], range[1]);
+  const hi = Math.max(range[0], range[1]);
+  const digits = forcedDigits !== null
+    ? forcedDigits
+    : Math.max(getCriticalDigits(lo, nearSettlement), getCriticalDigits(hi, nearSettlement));
+  const loPct = roundBoundPct(lo, "low", digits);
+  const hiPct = roundBoundPct(hi, "high", digits);
+  const loStr = fmtPctExactNum(loPct, digits);
+  const hiStr = fmtPctExactNum(hiPct, digits);
+  if (loStr === hiStr) return null;
+  return `[${loStr}, ${hiStr}]`;
+}
+
+function resolveSharedCriticalDigits(v, range, nearSettlement = false) {
+  let d = getCriticalDigits(v, nearSettlement);
+  if (Array.isArray(range) && range.length === 2 && Number.isFinite(range[0]) && Number.isFinite(range[1])) {
+    d = Math.max(d, getCriticalDigits(range[0], nearSettlement), getCriticalDigits(range[1], nearSettlement));
+  }
+  return d;
+}
+
+function isValidRolloverResult(res, prevFundingTime) {
+  return (
+    Boolean(res) &&
+    res.status === "ok" &&
+    Number.isFinite(res.tEndMs) &&
+    res.tEndMs > prevFundingTime &&
+    Number.isFinite(res.intervalHours) &&
+    res.intervalHours > 0 &&
+    Number.isFinite(res.fMin) &&
+    Number.isFinite(res.fMax) &&
+    res.fMin <= res.fMax &&
+    Number.isFinite(res.interest8h)
+  );
+}
+
+function nextExchangeSeq(id) {
+  const next = (state.exchangeSeq.get(id) || 0) + 1;
+  state.exchangeSeq.set(id, next);
+  return next;
+}
+
+function getRolloverTracker(id) {
+  const tr = state.rolloverTrackers.get(id);
+  if (!tr || tr.symbol !== state.symbol || tr.completed) return null;
+  return tr;
+}
+
+function ensureRolloverTracker(id, res, nowLocal) {
+  const existing = state.rolloverTrackers.get(id);
+  if (
+    existing &&
+    existing.symbol === state.symbol &&
+    !existing.completed &&
+    existing.previousFundingTime === res.tEndMs
+  ) {
+    return existing;
+  }
+  const cachedSettled = state.lastSettledByExchange.get(id) || null;
+  const prevSettled =
+    res.isSettled && Number.isFinite(res.settledFundingRate)
+      ? {
+          tEndMs: res.tEndMs,
+          fundingTime: res.settledFundingTime || res.tEndMs,
+          fundingRate: res.settledFundingRate,
+          intervalHours: res.intervalHours,
+        }
+      : isAdjacentPreviousSettled(cachedSettled, res)
+        ? cachedSettled
+        : null;
+  const tracker = {
+    exchangeId: id,
+    symbol: state.symbol,
+    previousFundingTime: res.tEndMs,
+    previousIntervalHours: res.intervalHours,
+    attempts: 0,
+    lastAttemptMs: 0,
+    nextRetryMs: nowLocal,
+    inFlight: false,
+    completed: false,
+    exhausted: false,
+    lastSettled: prevSettled,
+  };
+  state.rolloverTrackers.set(id, tracker);
+  return tracker;
+}
+
+function isAdjacentPreviousSettled(lastSettled, res) {
+  if (!lastSettled || !res || !Number.isFinite(lastSettled.tEndMs) || !Number.isFinite(res.tEndMs)) return false;
+  if (lastSettled.tEndMs >= res.tEndMs) return false;
+  if (Number.isFinite(res.tStartMs)) {
+    return Math.abs(res.tStartMs - lastSettled.tEndMs) <= 60000;
+  }
+  return false;
+}
+
+function recordExchangeResult(id, res, sym) {
+  const tracker = state.rolloverTrackers.get(id);
+  if (res.status === "ok" && res.isSettled && Number.isFinite(res.settledFundingRate)) {
+    const settledInfo = {
+      tEndMs: res.tEndMs,
+      fundingTime: res.settledFundingTime || res.tEndMs,
+      fundingRate: res.settledFundingRate,
+      intervalHours: res.intervalHours,
+    };
+    state.lastSettledByExchange.set(id, settledInfo);
+    if (tracker && tracker.symbol === sym && !tracker.completed) {
+      tracker.lastSettled = settledInfo;
+    }
+  }
+  if (tracker && tracker.symbol === sym && !tracker.completed) {
+    if (isValidRolloverResult(res, tracker.previousFundingTime)) {
+      tracker.completed = true;
+      tracker.inFlight = false;
+      tracker.exhausted = false;
+      if (tracker.lastSettled && isAdjacentPreviousSettled(tracker.lastSettled, res)) {
+        res.previousSettled = tracker.lastSettled;
+      }
+      state.rolloverTrackers.delete(id);
+    } else {
+      tracker.inFlight = false;
+      if (tracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+        tracker.exhausted = true;
+      }
+      res.rolloverPending = true;
+      res.expiryRetryExhausted = tracker.exhausted;
+      const effNow = Date.now() + (Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
+      if (res.status === "ok" && !res.isSettled && !isInSettlementGrace(res, effNow)) {
+        res.isExpired = true;
+        if (res.tEndMs > tracker.previousFundingTime) {
+          res.rolloverInvalidReason = "新周期返回参数不完整或无效，正在退避重试";
+        }
+      }
+    }
+  } else if (res.status === "ok") {
+    const lastSettled = state.lastSettledByExchange.get(id);
+    if (isAdjacentPreviousSettled(lastSettled, res)) {
+      res.previousSettled = lastSettled;
+    }
+  }
+  state.results.set(id, res);
 }
 
 function fmtNum(v, digits = 2) {
@@ -303,6 +523,7 @@ function computePredictionForRow(res) {
 
 function isDeterministicSummaryRow(res, pred) {
   if (!res || !pred) return false;
+  if (res.isSettled || pred.statusCode === "settled") return false;
   if (res.isProxy || res.isDegraded || pred.dataDegraded) return false;
   if (res.isHyperliquid) return false;
   if (pred.statusCode === "insufficient" || pred.statusCode === "expired") return false;
@@ -314,13 +535,19 @@ function updateScenarioUi() {
     el.scenarioStatus.textContent = "实时模式（各所取当前 P_now）";
     el.scenarioStatus.className = "scenario-pill";
   } else {
-    el.scenarioStatus.textContent = `情景推演：假设剩余溢价 ${fmtPct(state.assumedRemaining, 2, true)}`;
+    const pct = state.assumedRemaining * 100;
+    const raw4 = pct.toFixed(4);
+    const digits = raw4.endsWith("00") ? 2 : 4;
+    el.scenarioStatus.textContent = `情景推演：假设剩余溢价 ${fmtPct(state.assumedRemaining, digits, true)}`;
     el.scenarioStatus.className = "scenario-pill simulated";
   }
 }
 
 function updateKpis() {
   el.kpiSymbol.textContent = state.symbol || "—";
+  if (el.kpiCappedLabel) {
+    el.kpiCappedLabel.textContent = state.assumedRemaining === null ? "预计满费率" : "推演满费率";
+  }
   if (state.loading) {
     el.kpiUpdated.textContent = "正在并发拉取 7 所公开行情…";
   } else if (state.lastUpdatedAt) {
@@ -336,6 +563,7 @@ function updateKpis() {
   let capNeg = 0;
   let approaching = 0;
   let excludedEstimateCount = 0;
+  let settledHistoryCount = 0;
   let soonestEnd = Infinity;
   let soonestOffset = 0;
 
@@ -345,18 +573,20 @@ function updateKpis() {
     if (res.status === "ok") {
       okCount += 1;
       const effNow = getEffectiveNowMs(res);
-      if (Number.isFinite(res.tEndMs) && res.tEndMs > effNow && res.tEndMs < soonestEnd) {
+      if (!res.isSettled && Number.isFinite(res.tEndMs) && res.tEndMs > effNow && res.tEndMs < soonestEnd) {
         soonestEnd = res.tEndMs;
         soonestOffset = res.clockOffsetMs || 0;
       }
       const pred = computePredictionForRow(res);
       if (pred) {
-        if (!isDeterministicSummaryRow(res, pred)) {
+        if (res.isSettled || pred.statusCode === "settled") {
+          settledHistoryCount += 1;
+        } else if (!isDeterministicSummaryRow(res, pred)) {
           excludedEstimateCount += 1;
         } else if (
           pred.statusCode === "cap_pos" ||
           pred.statusCode === "cap_pos_zero_rem" ||
-          ((pred.statusCode === "settled" || pred.statusCode === "awaiting_settlement") &&
+          (pred.statusCode === "awaiting_settlement" &&
             Number.isFinite(pred.fPred) &&
             pred.fPred >= res.fMax - 1e-9)
         ) {
@@ -364,7 +594,7 @@ function updateKpis() {
         } else if (
           pred.statusCode === "cap_neg" ||
           pred.statusCode === "cap_neg_zero_rem" ||
-          ((pred.statusCode === "settled" || pred.statusCode === "awaiting_settlement") &&
+          (pred.statusCode === "awaiting_settlement" &&
             Number.isFinite(pred.fPred) &&
             pred.fPred <= res.fMin + 1e-9)
         ) {
@@ -392,9 +622,12 @@ function updateKpis() {
   const totalCap = capPos + capNeg;
   el.kpiCapped.textContent = String(totalCap);
   el.kpiCapped.className = `kpi-value mono${totalCap > 0 ? " has-alert" : ""}`;
+  const subNotes = [];
+  if (excludedEstimateCount > 0) subNotes.push(`不含 ${excludedEstimateCount} 所代理/不足/反推`);
+  if (settledHistoryCount > 0) subNotes.push(`不含 ${settledHistoryCount} 所上期已结`);
   el.kpiCappedSub.textContent =
-    excludedEstimateCount > 0
-      ? `正满 ${capPos} · 负满 ${capNeg}（不含 ${excludedEstimateCount} 所代理/不足/反推）`
+    subNotes.length > 0
+      ? `正满 ${capPos} · 负满 ${capNeg}（${subNotes.join("，")}）`
       : `正满 ${capPos} · 负满 ${capNeg}`;
 
   el.kpiApproaching.textContent = String(approaching);
@@ -437,12 +670,24 @@ function buildStatusBadges(res, pred) {
       })
     );
   }
+  if (pred.statusCode === "settled") {
+    const tracker = getRolloverTracker(res.id);
+    stack.appendChild(
+      h("span", {
+        className: tracker?.exhausted ? "badge badge-flag-orange" : "badge badge-muted",
+        textContent: tracker?.exhausted ? "下一周期数据暂不可用" : "历史已结·待换期",
+        title: tracker?.exhausted
+          ? "已多次自动重试仍未获取下一周期，系统继续低频恢复，可点击手动刷新"
+          : "上一期实际结算仅作历史展示，不计入当前周期预计满费率汇总",
+      })
+    );
+  }
   if (res.flags?.minuteApprox1h) {
     stack.appendChild(
       h("span", {
         className: "badge badge-approaching",
         textContent: "1m等权近似",
-        title: "官方 1h 为 5s 等权采样(720点)，当前用 1m 收盘值等权近似(60点)",
+        title: "当前采用1m近似采样，实际结算可能因5s采样差异触及上下限。",
       })
     );
   }
@@ -519,9 +764,27 @@ function buildDrawerRow(res, pred) {
     alerts.push(
       h("div", {
         className: "alert-banner orange",
-        textContent: res.expiryRetryExhausted
-          ? "⚠ 当前结算周期已结束，已多次自动重试仍未获取新周期或结算记录；请稍后手动点击「刷新行情」。"
-          : "⚠ 当前结算周期已结束且暂未收到结算确认，上一周期预测已失效；系统正在自动拉取下一周期数据。",
+        textContent: res.rolloverInvalidReason
+          ? `⚠ ${res.rolloverInvalidReason}；可手动点击「刷新行情」。`
+          : res.expiryRetryExhausted
+            ? "⚠ 下一周期数据暂不可用：已多次退避自动重试仍未获取新周期或结算记录；系统将继续低频恢复，您也可以手动点击「刷新行情」。"
+            : "⚠ 当前结算周期已结束且暂未收到结算确认，上一周期预测已失效；系统正在按退避策略自动拉取下一周期数据。",
+      })
+    );
+  }
+  if (res.flags?.minuteApprox1h && pred.statusCode !== "settled" && pred.statusCode !== "insufficient") {
+    alerts.push(
+      h("div", {
+        className: "alert-banner amber",
+        textContent: "⚠ 当前采用1m近似采样，实际结算可能因5s采样差异触及上下限。",
+      })
+    );
+  }
+  if (res.previousSettled && Number.isFinite(res.previousSettled.fundingRate)) {
+    alerts.push(
+      h("div", {
+        className: "alert-banner cyan",
+        textContent: `ℹ 上一期实际结算历史：${fmtPct(res.previousSettled.fundingRate, res.isHyperliquid ? 5 : 6)}（结算时间 ${fmtTimeStamp(res.previousSettled.fundingTime)}），不计入本周期预测汇总。`,
       })
     );
   }
@@ -542,10 +805,13 @@ function buildDrawerRow(res, pred) {
     );
   }
   if (res.flags?.hlDeadzone) {
+    const hlRateRange = fmtRateRangeOutward(pred.fPred, pred.fPredRange, 5);
+    const hlCapRange = formatCriticalRangeDisplay(pred.pCapRange, isNearSettlement(res, pred));
+    const hlFlrRange = formatCriticalRangeDisplay(pred.pFloorRange, isNearSettlement(res, pred));
     alerts.push(
       h("div", {
         className: "alert-banner amber",
-        textContent: `ℹ Hyperliquid 死区多解：基准费率 +0.00125%/h 对应 P_bar_past ∈ [-0.04%, +0.06%]。预测费率范围 ${fmtPctRange(pred.fPredRange) || "—"}，正满临界范围 ${fmtPctRange(pred.pCapRange, 2) || "—"}，负满临界范围 ${fmtPctRange(pred.pFloorRange, 2) || "—"}。`,
+        textContent: `ℹ Hyperliquid 死区多解：基准费率 +0.00125%/h 对应 P_bar_past ∈ [-0.04%, +0.06%]。预测费率${hlRateRange ? `范围 ${hlRateRange}` : ` ${fmtPct(pred.fPred, 5)}（显示精度内重合）`}，正满临界范围 ${hlCapRange || "—"}，负满临界范围 ${hlFlrRange || "—"}。`,
       })
     );
   }
@@ -558,10 +824,11 @@ function buildDrawerRow(res, pred) {
     );
   }
   if (pred.isSettled) {
+    const tracker = getRolloverTracker(res.id);
     alerts.push(
       h("div", {
         className: "alert-banner cyan",
-        textContent: `✓ 交易所已确认本周期结算（实际结算费率 ${fmtPct(pred.fPred, 6)}，结算时间 ${fmtTimeStamp(res.settledFundingTime || res.tEndMs)}）。`,
+        textContent: `✓ 上一期已确认结算（实际结算费率 ${fmtPct(pred.fPred, 6)}，结算时间 ${fmtTimeStamp(res.settledFundingTime || res.tEndMs)}）。该历史记录已移出当前周期预测汇总，${tracker?.exhausted ? "下一周期数据暂不可用（正在低频重试）。" : "正在自动切换至下一周期。"}`,
       })
     );
   } else if (pred.statusCode === "awaiting_settlement") {
@@ -646,6 +913,24 @@ function buildDrawerRow(res, pred) {
       ? `${(twap.coverageRatio * 100).toFixed(1)}%（预期 ${twap.expectedPastCount ?? pred.k} 根已收盘）`
       : "—";
 
+  const nearSettle = isNearSettlement(res, pred);
+  const capDigits = resolveSharedCriticalDigits(pred.pCap, pred.pCapRange, nearSettle);
+  const floorDigits = resolveSharedCriticalDigits(pred.pFloor, pred.pFloorRange, nearSettle);
+  const capDisp = formatCriticalDisplay(pred.pCap, "cap", pred.pCapBoundOp, nearSettle, capDigits);
+  const floorDisp = formatCriticalDisplay(pred.pFloor, "floor", pred.pFloorBoundOp, nearSettle, floorDigits);
+  const capParamLabel = pred.pCapBoundOp === "<="
+    ? "正满临界 P_cap（保守上限）"
+    : pred.pCapBoundOp === ">="
+      ? "正满临界 P_cap（保守下限）"
+      : "正满临界 P_cap（保守向上）";
+  const floorParamLabel = pred.pFloorBoundOp === ">="
+    ? "负满临界 P_floor（保守下限）"
+    : pred.pFloorBoundOp === "<="
+      ? "负满临界 P_floor（保守上限）"
+      : "负满临界 P_floor（保守向下）";
+  const quoteLagText = Number.isFinite(res.quoteLagMs)
+    ? ` / 行情滞后 ${(res.quoteLagMs / 1000).toFixed(1)}s`
+    : "";
   const paramItems = [
     ["总样本 M / 采样情况", sampleText],
     ["数据覆盖率", coverageText],
@@ -664,11 +949,17 @@ function buildDrawerRow(res, pred) {
     ["钳位带宽 d", fmtPct(CLAMP_BAND, 4, false)],
     ["正满均值线 P_bar_upper*", fmtPct(pred.pBarUpper, 4)],
     ["负满均值线 P_bar_lower*", fmtPct(pred.pBarLower, 4)],
+    [capParamLabel, capDisp ? capDisp.text : "—"],
+    [floorParamLabel, floorDisp ? floorDisp.text : "—"],
     [pred.isSimulated ? "推演假设剩余溢价" : "实时剩余假设 P_now", fmtPct(pred.usedRemaining, 4)],
+    ["距当前溢价 (正/负)", `${fmtPct(pred.deltaToCap, 4)} / ${fmtPct(pred.deltaToFloor, 4)}`],
+    ...(pred.isSimulated
+      ? [["距假设溢价 (正/负)", `${fmtPct(pred.deltaToCapFromAssumed, 4)} / ${fmtPct(pred.deltaToFloorFromAssumed, 4)}`]]
+      : []),
     ["预测结算均值 P_bar_pred", fmtPct(pred.pBarPred, 4)],
     ["当前使用上限 / 下限", `${fmtPct(res.fMax, 3)} / ${fmtPct(res.fMin, 3)}`],
     ["最新采样时间", fmtTimeStamp(twap.latestSampleTs)],
-    ["时钟源 / 偏移", `${res.timeSource || "local"} (${Math.round(res.clockOffsetMs || 0)}ms)`],
+    ["时钟源 / 偏移", `${res.timeSource || "local"} (${Math.round(res.clockOffsetMs || 0)}ms${quoteLagText})`],
     ["数据源", res.dataSource || "—"],
   ];
 
@@ -709,7 +1000,7 @@ function buildDrawerRow(res, pred) {
   ]);
 }
 
-function buildThreshLine({ side, label, value, boundOp, range, delta, role }) {
+function buildThreshLine({ side, label, value, boundOp, range, deltaLive, deltaAssumed, isSimulated, nearSettlement, role }) {
   const colorClass = side === "cap" ? "pos" : "neg";
   if (!Number.isFinite(value)) {
     return h("div", { className: "thresh-line dim" }, [`${label} —`]);
@@ -719,18 +1010,27 @@ function buildThreshLine({ side, label, value, boundOp, range, delta, role }) {
   else if (role === "secondary") classes.push("is-secondary");
   else classes.push(colorClass);
 
+  const sharedDigits = resolveSharedCriticalDigits(value, range, nearSettlement);
+  const disp = formatCriticalDisplay(value, side, boundOp, nearSettlement, sharedDigits);
   const children = [];
   if (role === "primary") {
     children.push(h("span", { className: "thresh-near-tag", textContent: "近" }));
   }
-  const prefix = boundOp ? `${label} ${boundOp} ` : `${label} `;
-  children.push(h("span", { className: "thresh-val", textContent: `${prefix}${fmtPct(value, 2)}` }));
-  if (range) {
-    children.push(h("span", { className: "thresh-diff", textContent: `区间 ${fmtPctRange(range, 2)}` }));
-  } else if (Number.isFinite(delta)) {
-    children.push(h("span", { className: "thresh-diff", textContent: `(差 ${fmtPct(delta, 2)})` }));
+  children.push(h("span", { className: "thresh-val", textContent: `${label} ${disp.text}` }));
+
+  const rangeText = formatCriticalRangeDisplay(range, nearSettlement, sharedDigits);
+  let titleText = disp.fullTitle;
+  if (rangeText) {
+    children.push(h("span", { className: "thresh-diff", textContent: `区间 ${rangeText}` }));
+  } else if (isSimulated && Number.isFinite(deltaAssumed)) {
+    const liveNote = Number.isFinite(deltaLive) ? ` · 距今差 ${fmtPct(deltaLive, 4)}` : "";
+    children.push(h("span", { className: "thresh-diff", textContent: `(距假设差 ${fmtPct(deltaAssumed, 4)})` }));
+    titleText += ` | 距假设差 ${fmtPct(deltaAssumed, 6)}${liveNote}`;
+  } else if (Number.isFinite(deltaLive)) {
+    children.push(h("span", { className: "thresh-diff", textContent: `(差 ${fmtPct(deltaLive, 4)})` }));
+    titleText += ` | 距当前差 ${fmtPct(deltaLive, 6)}`;
   }
-  return h("div", { className: classes.join(" ") }, children);
+  return h("div", { className: classes.join(" "), title: titleText }, children);
 }
 
 function buildDualProgress(res, pred) {
@@ -806,28 +1106,49 @@ function replaceExchangeRow(id) {
   }
 }
 
-async function retryExchange(id, { invalidateCache = false } = {}) {
-  if (!state.symbol || state.retrying.has(id)) return;
+async function retryExchange(id, { invalidateCache = false, isRollover = false } = {}) {
+  if (!state.symbol || state.retrying.has(id) || state.inFlightExchanges.has(id)) return;
   const sym = state.symbol;
   const seq = state.requestSeq;
+  const exSeq = nextExchangeSeq(id);
+  const tracker = isRollover ? state.rolloverTrackers.get(id) : getRolloverTracker(id);
   if (invalidateCache) invalidateExchangeCache(id);
   state.retrying.add(id);
+  state.inFlightExchanges.add(id);
+  if (tracker && tracker.symbol === sym && !tracker.completed) {
+    tracker.inFlight = true;
+  }
   replaceExchangeRow(id);
   try {
     const res = await fetchExchange(id, sym);
-    if (seq !== state.requestSeq || sym !== state.symbol) return;
-    const prevTracker = state.expiredTriggeredFor.get(id);
-    if (
-      res.status === "ok" &&
-      (res.isSettled || (prevTracker && Number.isFinite(res.tEndMs) && res.tEndMs > prevTracker.tEndMs))
-    ) {
-      state.expiredTriggeredFor.delete(id);
+    if (seq !== state.requestSeq || sym !== state.symbol || state.exchangeSeq.get(id) !== exSeq) {
+      return;
     }
-    state.results.set(id, res);
+    recordExchangeResult(id, res, sym);
+    state.lastUpdatedAt = Date.now();
+  } catch (err) {
+    if (seq !== state.requestSeq || sym !== state.symbol || state.exchangeSeq.get(id) !== exSeq) {
+      return;
+    }
+    const meta = EXCHANGE_ORDER.find((m) => m.id === id);
+    const errRes = {
+      id,
+      name: meta?.name || id,
+      tier: meta?.tier || 3,
+      tierLabel: meta?.tierLabel || "",
+      status: "error",
+      error: err?.message ? String(err.message) : "请求失败",
+    };
+    recordExchangeResult(id, errRes, sym);
     state.lastUpdatedAt = Date.now();
   } finally {
-    if (seq === state.requestSeq) {
+    if (seq === state.requestSeq && sym === state.symbol && state.exchangeSeq.get(id) === exSeq) {
       state.retrying.delete(id);
+      state.inFlightExchanges.delete(id);
+      const activeTracker = state.rolloverTrackers.get(id);
+      if (activeTracker && activeTracker.symbol === sym) {
+        activeTracker.inFlight = false;
+      }
       replaceExchangeRow(id);
       updateKpis();
     }
@@ -881,10 +1202,29 @@ function buildRow(meta) {
   }
 
   if (res.status === "error") {
-    const isRetrying = state.retrying.has(meta.id);
+    const isRetrying = state.retrying.has(meta.id) || state.inFlightExchanges.has(meta.id);
+    const tracker = getRolloverTracker(meta.id);
     const errChildren = [
       h("div", { className: "err-msg", textContent: res.error || "接口异常" }),
     ];
+    if (tracker) {
+      errChildren.push(
+        h("div", {
+          className: "err-hint",
+          textContent: tracker.exhausted
+            ? "下一周期数据暂不可用（已多次重试，正低频自动恢复，可手动点击重试）"
+            : "跨周期切换重试中（按退避策略自动恢复，也可手动重试）",
+        })
+      );
+      if (tracker.lastSettled && Number.isFinite(tracker.lastSettled.fundingRate)) {
+        errChildren.push(
+          h("div", {
+            className: "err-hint",
+            textContent: `上期实际结算历史：${fmtPct(tracker.lastSettled.fundingRate, 6)}（结算时间 ${fmtTimeStamp(tracker.lastSettled.fundingTime)}，不计入本期汇总）`,
+          })
+        );
+      }
+    }
     if (meta.id === "okx") {
       errChildren.push(h("div", { className: "err-hint", textContent: `排查提示：${OKX_PROXY_HINT}` }));
     }
@@ -896,11 +1236,16 @@ function buildRow(meta) {
               h("span", { className: "venue-name", textContent: meta.name }),
               h("span", { className: `tier-badge ${tierClass}`, textContent: meta.tierLabel }),
             ]),
-            h("span", { className: "venue-contract", textContent: "拉取异常（不阻塞其余平台）" }),
+            h("span", { className: "venue-contract", textContent: tracker?.exhausted ? "下一周期数据暂不可用" : "拉取异常（不阻塞其余平台）" }),
           ]),
         ]),
         h("td", { colSpan: 4 }, errChildren),
-        h("td", {}, [h("span", { className: "badge badge-err", textContent: "请求失败" })]),
+        h("td", {}, [
+          h("span", {
+            className: tracker?.exhausted ? "badge badge-flag-orange" : "badge badge-err",
+            textContent: tracker?.exhausted ? "下一周期数据暂不可用" : "请求失败",
+          }),
+        ]),
         h("td", { className: "num" }, [
           h("button", {
             type: "button",
@@ -911,7 +1256,7 @@ function buildRow(meta) {
             textContent: isRetrying ? "重试中…" : "重试",
             onClick: (e) => {
               e.stopPropagation();
-              retryExchange(meta.id);
+              retryExchange(meta.id, { invalidateCache: Boolean(tracker), isRollover: Boolean(tracker) });
             },
           }),
         ]),
@@ -935,12 +1280,14 @@ function buildRow(meta) {
 
   let capRole = "neutral";
   let floorRole = "neutral";
+  const distCapRef = pred.isSimulated ? pred.deltaToCapFromAssumed : pred.deltaToCap;
+  const distFloorRef = pred.isSimulated ? pred.deltaToFloorFromAssumed : pred.deltaToFloor;
   if (!pred.isLocked && pred.statusCode !== "insufficient" && pred.statusCode !== "expired") {
-    const hasCapDist = Number.isFinite(pred.deltaToCap);
-    const hasFloorDist = Number.isFinite(pred.deltaToFloor);
+    const hasCapDist = Number.isFinite(distCapRef);
+    const hasFloorDist = Number.isFinite(distFloorRef);
     if (hasCapDist && hasFloorDist) {
-      const distCap = Math.abs(pred.deltaToCap);
-      const distFloor = Math.abs(pred.deltaToFloor);
+      const distCap = Math.abs(distCapRef);
+      const distFloor = Math.abs(distFloorRef);
       if (Math.abs(distCap - distFloor) >= 1e-9) {
         capRole = distCap < distFloor ? "primary" : "secondary";
         floorRole = distFloor < distCap ? "primary" : "secondary";
@@ -954,6 +1301,7 @@ function buildRow(meta) {
     }
   }
 
+  const nearSettle = isNearSettlement(res, pred);
   const capLine =
     pred.isSettled
       ? h("div", { className: "thresh-line dim", textContent: "正满: 已结算" })
@@ -967,7 +1315,10 @@ function buildRow(meta) {
               value: pred.pCap,
               boundOp: pred.pCapBoundOp,
               range: pred.pCapRange,
-              delta: pred.deltaToCap,
+              deltaLive: pred.deltaToCap,
+              deltaAssumed: pred.deltaToCapFromAssumed,
+              isSimulated: pred.isSimulated,
+              nearSettlement: nearSettle,
               role: capRole,
             });
   const floorLine =
@@ -983,10 +1334,14 @@ function buildRow(meta) {
               value: pred.pFloor,
               boundOp: pred.pFloorBoundOp,
               range: pred.pFloorRange,
-              delta: pred.deltaToFloor,
+              deltaLive: pred.deltaToFloor,
+              deltaAssumed: pred.deltaToFloorFromAssumed,
+              isSimulated: pred.isSimulated,
+              nearSettlement: nearSettle,
               role: floorRole,
             });
 
+  const rateDigits = res.isHyperliquid ? 5 : 4;
   const predPrefix = pred.isSettled
     ? "实结 "
     : pred.statusCode === "expired"
@@ -999,8 +1354,8 @@ function buildRow(meta) {
     pred.fPred === null
       ? `${predPrefix}—`
       : pred.fPredBoundOp
-        ? `${predPrefix}${pred.fPredBoundOp} ${fmtPct(pred.fPred, 4)}`
-        : `${predPrefix}${fmtPct(pred.fPred, 4)}`;
+        ? `${predPrefix}${pred.fPredBoundOp} ${fmtPct(pred.fPred, rateDigits)}`
+        : `${predPrefix}${fmtPct(pred.fPred, rateDigits)}`;
 
   const rateColChildren = [
     h("div", {
@@ -1008,11 +1363,14 @@ function buildRow(meta) {
       textContent: predDisplay,
     }),
   ];
-  if (pred.fPredRange) {
+  const predRangeText = res.isHyperliquid
+    ? fmtRateRangeOutward(pred.fPred, pred.fPredRange, rateDigits)
+    : fmtPctRange(pred.fPredRange, rateDigits);
+  if (predRangeText) {
     rateColChildren.push(
       h("div", {
         className: "cell-note",
-        textContent: `范围 ${fmtPctRange(pred.fPredRange, 4)}`,
+        textContent: `范围 ${predRangeText}`,
       })
     );
   }
@@ -1020,7 +1378,7 @@ function buildRow(meta) {
     rateColChildren.push(
       h("div", {
         className: "cell-sub",
-        textContent: `已锁定节点 ${fmtPct(res.lockedPeriod.fundingRate, 4)}`,
+        textContent: `已锁定节点 ${fmtPct(res.lockedPeriod.fundingRate, rateDigits)}`,
         title: res.lockedPeriod.note,
       })
     );
@@ -1028,13 +1386,24 @@ function buildRow(meta) {
     rateColChildren.push(
       h("div", {
         className: "cell-sub",
-        textContent: `盘中 ${fmtPct(res.displayFundingRate, 4)}`,
+        textContent: `盘中 ${fmtPct(res.displayFundingRate, rateDigits)}`,
         title: res.displayFundingNote || "",
       })
     );
   }
+  if (res.previousSettled && Number.isFinite(res.previousSettled.fundingRate) && !pred.isSettled) {
+    rateColChildren.push(
+      h("div", {
+        className: "cell-sub",
+        textContent: `上期实结 ${fmtPct(res.previousSettled.fundingRate, rateDigits)}`,
+        title: "上一周期实际结算历史，不计入本期预测汇总",
+      })
+    );
+  }
   if (pred.isSimulated) {
-    rateColChildren.push(h("div", { className: "cell-note", textContent: `按假设 ${fmtPct(pred.usedRemaining, 2)}` }));
+    const simPct = pred.usedRemaining * 100;
+    const simDigits = simPct.toFixed(4).endsWith("00") ? 2 : 4;
+    rateColChildren.push(h("div", { className: "cell-note", textContent: `按假设 ${fmtPct(pred.usedRemaining, simDigits)}` }));
   }
 
   const row = h(
@@ -1149,12 +1518,13 @@ async function runSearch(rawSymbol, { silent = false, invalidateCaches = false }
 
   const seq = ++state.requestSeq;
   state.retrying.clear();
+  state.inFlightExchanges.clear();
   if (changed) {
     state.expanded.clear();
-    state.expiredTriggeredFor.clear();
+    state.rolloverTrackers.clear();
+    state.lastSettledByExchange.clear();
   }
   if (invalidateCaches) {
-    state.expiredTriggeredFor.clear();
     invalidateExchangeCache();
   }
   if (!silent) {
@@ -1164,14 +1534,44 @@ async function runSearch(rawSymbol, { silent = false, invalidateCaches = false }
   setLoadingUi(true);
   updateKpis();
 
-  const jobs = EXCHANGE_ORDER.map((meta) =>
-    fetchExchange(meta.id, base).then((res) => {
-      if (seq !== state.requestSeq) return;
-      state.results.set(meta.id, res);
-      state.lastUpdatedAt = Date.now();
-      renderTable();
-    })
-  );
+  const jobs = EXCHANGE_ORDER.map((meta) => {
+    const exSeq = nextExchangeSeq(meta.id);
+    // Keep rolloverTracker.inFlight synced with runSearch so tickCountdowns never fires a competing retry.
+    const activeTracker = getRolloverTracker(meta.id);
+    if (activeTracker) {
+      activeTracker.inFlight = true;
+      if (!invalidateCaches) invalidateExchangeCache(meta.id);
+    }
+    state.inFlightExchanges.add(meta.id);
+    if (silent && activeTracker) {
+      replaceExchangeRow(meta.id);
+    }
+    return fetchExchange(meta.id, base)
+      .then((res) => {
+        if (seq !== state.requestSeq || base !== state.symbol || state.exchangeSeq.get(meta.id) !== exSeq) return;
+        state.inFlightExchanges.delete(meta.id);
+        const tr = state.rolloverTrackers.get(meta.id);
+        if (tr && tr.symbol === base) {
+          tr.inFlight = false;
+        }
+        recordExchangeResult(meta.id, res, base);
+        state.lastUpdatedAt = Date.now();
+        renderTable();
+      })
+      .finally(() => {
+        if (seq === state.requestSeq && base === state.symbol && state.exchangeSeq.get(meta.id) === exSeq) {
+          const wasInFlight = state.inFlightExchanges.delete(meta.id);
+          const tr = state.rolloverTrackers.get(meta.id);
+          if (tr && tr.symbol === base) {
+            tr.inFlight = false;
+          }
+          if (wasInFlight) {
+            replaceExchangeRow(meta.id);
+            updateKpis();
+          }
+        }
+      });
+  });
 
   await Promise.allSettled(jobs);
   if (seq === state.requestSeq) {
@@ -1197,47 +1597,53 @@ function syncAutoRefresh() {
 
 function tickCountdowns() {
   const nowLocal = Date.now();
-  const expiredIds = [];
+  const rolloverIds = [];
   for (const meta of EXCHANGE_ORDER) {
     const res = state.results.get(meta.id);
-    if (!res || res.status !== "ok" || !Number.isFinite(res.tEndMs)) continue;
-    const effNow = nowLocal + (Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
-    if (effNow >= res.tEndMs && !res.isSettled) {
-      const inSettlementGrace = isInSettlementGrace(res, effNow);
-      let needsRender = false;
-      if (!inSettlementGrace && !res.isExpired) {
-        res.isExpired = true;
-        needsRender = true;
-      }
-      if (state.symbol && !state.retrying.has(meta.id)) {
-        const rec = state.expiredTriggeredFor.get(meta.id);
-        const tracker = rec && rec.tEndMs === res.tEndMs
-          ? rec
-          : { tEndMs: res.tEndMs, lastAttemptMs: 0, attempts: 0 };
-        if (tracker.attempts < EXPIRY_RETRY_DELAYS_MS.length) {
-          const delay = EXPIRY_RETRY_DELAYS_MS[tracker.attempts];
-          if (tracker.attempts === 0 || nowLocal - tracker.lastAttemptMs >= delay) {
-            tracker.lastAttemptMs = nowLocal;
-            tracker.attempts += 1;
-            state.expiredTriggeredFor.set(meta.id, tracker);
-            res.expiryRetryExhausted = false;
-            expiredIds.push(meta.id);
-          }
-        } else if (!res.expiryRetryExhausted) {
-          res.expiryRetryExhausted = true;
+    let tracker = getRolloverTracker(meta.id);
+    let needsRender = false;
+
+    if (res && res.status === "ok" && Number.isFinite(res.tEndMs)) {
+      const effNow = nowLocal + (Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
+      if (effNow >= res.tEndMs) {
+        const inSettlementGrace = isInSettlementGrace(res, effNow);
+        if (!res.isSettled && !inSettlementGrace && !res.isExpired) {
+          res.isExpired = true;
           needsRender = true;
         }
+        // Track rollover independently even when previous period is settled or auto-refresh is OFF.
+        if (state.symbol) {
+          tracker = ensureRolloverTracker(meta.id, res, nowLocal);
+        }
       }
-      if (needsRender) {
-        replaceExchangeRow(meta.id);
-        updateKpis();
+    }
+
+    if (tracker && state.symbol && !state.retrying.has(meta.id) && !state.inFlightExchanges.has(meta.id) && !tracker.inFlight) {
+      if (nowLocal >= tracker.nextRetryMs) {
+        const attemptIdx = tracker.attempts;
+        tracker.lastAttemptMs = nowLocal;
+        tracker.attempts += 1;
+        if (tracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+          // Defer setting tracker.exhausted until this attempt resolves without rolling over.
+          tracker.nextRetryMs = nowLocal + ROLLOVER_LOW_FREQ_RETRY_MS;
+        } else {
+          const nextDelay = ROLLOVER_RETRY_DELAYS_MS[attemptIdx + 1] ?? ROLLOVER_LOW_FREQ_RETRY_MS;
+          tracker.nextRetryMs = nowLocal + nextDelay;
+          if (res) res.expiryRetryExhausted = false;
+        }
+        rolloverIds.push(meta.id);
       }
+    }
+
+    if (needsRender) {
+      replaceExchangeRow(meta.id);
+      updateKpis();
     }
   }
 
   // Auto-invalidate cache and fetch next cycle even when 30s auto-refresh is OFF.
-  for (const id of expiredIds) {
-    retryExchange(id, { invalidateCache: true });
+  for (const id of rolloverIds) {
+    retryExchange(id, { invalidateCache: true, isRollover: true });
   }
 
   const cells = document.querySelectorAll(".countdown-cell");
@@ -1311,7 +1717,7 @@ function bindEvents() {
 
   el.scenarioSlider.addEventListener("input", () => {
     const pct = Number(el.scenarioSlider.value);
-    el.scenarioInput.value = pct.toFixed(2);
+    el.scenarioInput.value = pct.toFixed(4);
     state.assumedRemaining = pct / 100;
     updateScenarioUi();
     renderTable();

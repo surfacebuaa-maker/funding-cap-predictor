@@ -777,10 +777,13 @@ globalThis.fetch = async (url) => {
     });
   }
   if (url.startsWith("https://www.okx.com/api/v5/market/mark-price-candles?")) {
-    return makeResp({ code: "0", data: [[String(INPUT.tStart4h), "0", "0", "0", "100.2", "0", "0", "0", "1"]] });
+    return makeResp({ code: "0", data: [[String(INPUT.tStart4h), "0", "0", "0", "100.2", "1"]] });
   }
   if (url.startsWith("https://www.okx.com/api/v5/market/index-candles?")) {
-    return makeResp({ code: "0", data: [[String(INPUT.tStart4h), "0", "0", "0", "100.0", "0", "0", "0", "1"]] });
+    return makeResp({ code: "0", data: [[String(INPUT.tStart4h), "0", "0", "0", "100.0", "1"]] });
+  }
+  if (url === "https://www.okx.com/api/v5/public/time") {
+    return makeResp({ code: "0", data: [{ ts: String(INPUT.tStart4h + 4 * 60000 + 5000) }] });
   }
 
   // Gate: native premium_index (seconds, limit=1000, start < ts <= end, YB_USDT zero/positive check)
@@ -966,6 +969,9 @@ emit({ bn1, bn4, bnNewAfterInvalidate, bnAfterLateResolve, okxNative, okxDegrade
         body = """
 globalThis.fetch = async (url) => {
   REQUEST_URLS.push(url);
+  if (url === "https://www.okx.com/api/v5/public/time") {
+    return makeResp({ code: "0", data: [{ ts: String(INPUT.tEnd4h + 5000) }] });
+  }
   if (url.includes("/public/funding-rate?instId=BTC-USDT-SWAP")) {
     return makeResp({
       code: "0",
@@ -1015,6 +1021,7 @@ globalThis.fetch = async (url) => {{
   // Binance: 1h capped awaiting settlement? Use 60 closed bars with nowMs = tEnd (just closed, no settled record yet).
   if (url === "https://fapi.binance.com/fapi/v1/exchangeInfo") return mk({{ symbols: [{{ symbol: "CAPUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }}] }});
   if (url === "https://fapi.binance.com/fapi/v1/fundingInfo") return mk([{{ symbol: "CAPUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" }}]);
+  if (url === "https://fapi.binance.com/fapi/v1/time") return mk({{ serverTime: tEnd + 1000 }});
   if (url.includes("fapi.binance.com/fapi/v1/premiumIndex?")) return mk({{ nextFundingTime: tEnd, interestRate: "0.0001", lastFundingRate: "0.02", time: tEnd + 1000 }});
   if (url.includes("fapi.binance.com/fapi/v1/premiumIndexKlines?")) {{
     const rows = Array.from({{ length: 60 }}, (_, i) => [tStart1h + i * 60000, "0", "0", "0", "0.20", "0", tStart1h + (i + 1) * 60000 - 1]);
@@ -1025,8 +1032,8 @@ globalThis.fetch = async (url) => {{
   if (url === "https://api.gateio.ws/api/v4/futures/usdt/contracts") return mk([{{ name: "CAP_USDT", status: "trading", in_delisting: false }}]);
   if (url.includes("contracts/CAP_USDT")) return mk({{ funding_interval: 3600, funding_next_apply: tEnd / 1000, funding_rate_limit: "0.02", interest_rate: "0.0003", mark_price: "120", index_price: "100" }});
   if (url.includes("premium_index?")) return mk({{ message: "down" }}, false, 500);
-  if (url.includes("contract=mark_CAP_USDT")) return mk(Array.from({{ length: 60 }}, (_, i) => ({{ t: (tStart1h + (i + 1) * 60000) / 1000, c: "120" }})));
-  if (url.includes("contract=index_CAP_USDT")) return mk(Array.from({{ length: 60 }}, (_, i) => ({{ t: (tStart1h + (i + 1) * 60000) / 1000, c: "100" }})));
+  if (url.includes("contract=mark_CAP_USDT")) return mk(Array.from({{ length: 60 }}, (_, i) => ({{ t: (tStart1h + i * 60000) / 1000, c: "120" }})));
+  if (url.includes("contract=index_CAP_USDT")) return mk(Array.from({{ length: 60 }}, (_, i) => ({{ t: (tStart1h + i * 60000) / 1000, c: "100" }})));
   // Hyperliquid: Tier 3 reverse-solve (normal funding, MUST still be excluded from deterministic kpiCapped!)
   if (url === "https://api.hyperliquid.xyz/info") return mk([{{ universe: [{{ name: "CAP" }}] }}, [{{ funding: "0.005", premium: "0.06" }}]]);
   return mk({{}}, false, 404);
@@ -1237,6 +1244,873 @@ globalThis.__extra = {{ initPi, initEi, afterGraceTicksPi, afterGraceTicksEi, gr
         self.assertNotIn("采样完成，等待结算", data["extra"]["degradedText"])
 
 
+class TestRound2RegressionSuite(unittest.TestCase):
+    """Explicit assertions covering all 15 Round 2 requirements."""
+
+    def test_r2_01_02_03_04_15_rollover_settled_503_backoff_kpi_and_interval_switch(self) -> None:
+        """Items 1, 2, 3, 4, 15: settled rollover, HTTP 503 recovery, backoff+low-freq recovery, KPI exclusion, 4h->1h & 1h->4h cache invalidation."""
+        # 1 + 4: settled previous -2% returned at +1s -> excluded from KPI immediately, still rolls at +7s to 0%
+        act_settled = """
+const tEnd = 1797854400000;
+let now = tEnd - 55000;
+Date.now = () => now;
+let calls = 0, fiCalls = 0;
+globalThis.fetch = async (url) => {
+  const mk = (d, ok = true, status = 200) => ({ ok, status, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("binance.com")) return mk({}, false, 404);
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "BTWUSDT", baseAsset: "BTW", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) { fiCalls++; return mk([{ symbol: "BTWUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" }]); }
+  const next = now < tEnd + 5000 ? tEnd : tEnd + 3600000;
+  if (url.includes("premiumIndex?")) { calls++; return mk({ symbol: "BTWUSDT", interestRate: "0.0001", time: now, nextFundingTime: next }); }
+  if (url.includes("premiumIndexKlines?")) {
+    const rows = [];
+    for (let i = 0; i < 60; i++) {
+      const t = next - 3600000 + i * 60000;
+      if (t > now) break;
+      rows.push([t, "0", "0", "0", next === tEnd ? "-0.18" : "0.0", "0", t + 59999]);
+    }
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) return mk([{ fundingTime: tEnd + 1, fundingRate: "-0.02" }]);
+  return mk({}, false, 404);
+};
+getEl("symbol-input").value = "BTW";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 30; z++) await tick();
+const snaps = [];
+for (const dt of [-55000, 1000, 3000, 7000, 20000]) {
+  now = tEnd + dt;
+  if (dt > 0) for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let z = 0; z < 30; z++) await tick();
+  snaps.push({
+    dt, calls, fiCalls,
+    kpi: getEl("kpi-capped").textContent,
+    kpiSub: getEl("kpi-capped-sub").textContent,
+    soonest: getEl("kpi-soonest").textContent,
+    row: getEl("matrix-body").children[0].textContent,
+  });
+}
+globalThis.__extra = snaps;
+"""
+        s_out = run_app_scenario("", act_settled)["extra"]
+        self.assertEqual(s_out[0]["kpi"], "1")
+        self.assertEqual(s_out[1]["kpi"], "0")  # settled -2% MUST NOT count in current KPI
+        self.assertIn("不含 1 所上期已结", s_out[1]["kpiSub"])
+        self.assertIn("已结算", s_out[1]["row"])
+        self.assertIn("历史已结·待换期", s_out[1]["row"])
+        self.assertIn("最近结算 —", s_out[1]["soonest"])
+        self.assertEqual(s_out[2]["calls"], s_out[1]["calls"])  # throttled inside 5s backoff
+        self.assertEqual(s_out[3]["calls"], 3)  # recovered at +7s
+        self.assertGreater(s_out[3]["fiCalls"], s_out[0]["fiCalls"])  # cache invalidated!
+        self.assertIn("预测 +0.0013%", s_out[3]["row"])
+        self.assertIn("上期实结 -2.0000%", s_out[3]["row"])
+        self.assertEqual(s_out[4]["calls"], 3)  # stopped retrying after rollover completed
+
+        # 2 + 3: HTTP 503 recovery, full backoff 0/5/10/20/30/60s, exhausted label, low-freq 60s recovery
+        act_backoff = """
+const tEnd = 1797854400000;
+let now = tEnd - 55000;
+Date.now = () => now;
+let calls = 0, recover = false;
+globalThis.fetch = async (url) => {
+  const mk = (d, ok = true, status = 200) => ({ ok, status, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("binance.com")) return mk({}, false, 404);
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "BTWUSDT", baseAsset: "BTW", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "BTWUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" }]);
+  if (url.includes("premiumIndex?")) {
+    calls++;
+    if (calls >= 2 && !recover) return mk({}, false, 503);
+    const next = recover ? tEnd + 3600000 : tEnd;
+    return mk({ symbol: "BTWUSDT", interestRate: "0.0001", time: now, nextFundingTime: next });
+  }
+  if (url.includes("premiumIndexKlines?")) {
+    const next = recover ? tEnd + 3600000 : tEnd;
+    const count = recover ? 4 : 59;
+    const rows = Array.from({ length: count }, (_, i) => [next - 3600000 + i * 60000, "0", "0", "0", recover ? "0.0" : "-0.18", "0", next - 3600000 + (i + 1) * 60000 - 1]);
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) return mk([]);
+  return mk({}, false, 404);
+};
+getEl("symbol-input").value = "BTW";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 30; z++) await tick();
+const trace = [];
+// Exact cumulative offsets for delays [0, 5, 10, 20, 30, 60] starting at +1s:
+// 1(+0)->call 2, 5(no), 6(+5)->call 3, 15(no), 16(+10)->call 4, 35(no), 36(+20)->call 5, 65(no), 66(+30)->call 6, 125(no), 126(+60)->call 7(exhausted), 186(+60 low-freq)->recover call 8!
+for (const dt of [1000, 5000, 6000, 15000, 16000, 35000, 36000, 65000, 66000, 125000, 126000, 185000, 186000]) {
+  if (dt === 186000) recover = true;
+  now = tEnd + dt;
+  for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let z = 0; z < 30; z++) await tick();
+  trace.push({ dt, calls, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+}
+globalThis.__extra = trace;
+"""
+        b_out = {x["dt"]: x for x in run_app_scenario("", act_backoff)["extra"]}
+        self.assertEqual(b_out[1000]["calls"], 2)
+        self.assertEqual(b_out[1000]["kpi"], "0")
+        self.assertEqual(b_out[5000]["calls"], 2)
+        self.assertEqual(b_out[6000]["calls"], 3)
+        self.assertEqual(b_out[15000]["calls"], 3)
+        self.assertEqual(b_out[16000]["calls"], 4)
+        self.assertEqual(b_out[35000]["calls"], 4)
+        self.assertEqual(b_out[36000]["calls"], 5)
+        self.assertEqual(b_out[65000]["calls"], 5)
+        self.assertEqual(b_out[66000]["calls"], 6)
+        self.assertEqual(b_out[125000]["calls"], 6)
+        self.assertEqual(b_out[126000]["calls"], 7)
+        self.assertIn("下一周期数据暂不可用", b_out[126000]["row"])
+        self.assertEqual(b_out[185000]["calls"], 7)
+        self.assertEqual(b_out[186000]["calls"], 8)  # low-freq 60s recovery succeeded!
+        self.assertIn("预测 +0.0013%", b_out[186000]["row"])
+
+        # 15: dynamic interval rollover 4h -> 1h and 1h -> 4h with cap/floor/interest refresh
+        act_iv = """
+const tEnd = 1797854400000;
+let now = tEnd - 55000;
+Date.now = () => now;
+let phase = 1; // 1: 4h ±2%, 2: 1h ±1% i=0.0, 3: 4h ±3% i=0.0002
+const nextOf = () => phase === 1 ? tEnd : (phase === 2 ? tEnd + 3600000 : tEnd + 5 * 3600000);
+const ivOf = () => phase === 2 ? 1 : 4;
+const capOf = () => phase === 1 ? "0.02" : (phase === 2 ? "0.01" : "0.03");
+const i8Of = () => phase === 1 ? "0.0001" : (phase === 2 ? "0.0" : "0.0002");
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "SWUSDT", baseAsset: "SW", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "SWUSDT", fundingIntervalHours: ivOf(), adjustedFundingRateCap: capOf(), adjustedFundingRateFloor: "-" + capOf() }]);
+  if (url.includes("premiumIndex?")) return mk({ symbol: "SWUSDT", interestRate: i8Of(), time: now, nextFundingTime: nextOf() });
+  if (url.includes("premiumIndexKlines?")) {
+    const next = nextOf(), iv = ivOf(), start = next - iv * 3600000;
+    return mk([[start, "0", "0", "0", "0.0", "0", start + 59999]]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "SW";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 30; z++) await tick();
+getEl("matrix-body").children[0].dispatch("click");
+await tick();
+const r1 = getEl("matrix-body").children.map(c => c.textContent).join("\\n");
+phase = 2; now = tEnd + 2000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+for (let z = 0; z < 30; z++) await tick();
+const r2 = getEl("matrix-body").children.map(c => c.textContent).join("\\n");
+phase = 3; now = tEnd + 3600000 + 2000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+for (let z = 0; z < 30; z++) await tick();
+const r3 = getEl("matrix-body").children.map(c => c.textContent).join("\\n");
+globalThis.__extra = { r1, r2, r3 };
+"""
+        iv_out = run_app_scenario("", act_iv)["extra"]
+        self.assertIn("4h · ", iv_out["r1"])
+        self.assertIn("TWAP", iv_out["r1"])
+        self.assertIn("+2.000%", iv_out["r1"])
+        self.assertIn("基准利率 I_8h+0.0100%", iv_out["r1"])
+        self.assertIn("1h · ", iv_out["r2"])
+        self.assertIn("SMA", iv_out["r2"])
+        self.assertIn("+1.000%", iv_out["r2"])
+        self.assertIn("基准利率 I_8h0.0000%", iv_out["r2"])
+        self.assertIn("4h · ", iv_out["r3"])
+        self.assertIn("TWAP", iv_out["r3"])
+        self.assertIn("+3.000%", iv_out["r3"])
+        self.assertIn("基准利率 I_8h+0.0200%", iv_out["r3"])
+
+    def test_r2_05_06_13_gate_fallback_params_and_window_semantics(self) -> None:
+        """Items 5, 6, 13: Gate fallback forbids limit with from/to, uses start<=ts<end & ts+60s<=now; native keeps start<ts<=end & limit=1000."""
+        body = """
+const start = 1798610400000;
+const end = start + 3600000;
+const now = start + 59 * 60000 + 5000;
+Date.now = () => now;
+const gtMeta = { name: "BTC_USDT", status: "trading", in_delisting: false, funding_interval: 3600, funding_next_apply: end / 1000, funding_rate_limit: "0.02", interest_rate: "0.0003" };
+const nativeUrls = [], proxyUrls = [];
+let mode = "native";
+globalThis.fetch = async (url) => {
+  if (mode === "native") nativeUrls.push(url); else proxyUrls.push(url);
+  if (url.endsWith("/contracts")) return makeResp([gtMeta]);
+  if (url.endsWith("/BTC_USDT")) return makeResp(gtMeta, 200, { Date: new Date(now).toUTCString() });
+  if (url.includes("/premium_index?")) {
+    if (mode === "proxy") return makeResp({ message: "unavailable" }, 503);
+    // Include tStart (must be excluded by end_inclusive) + 59 bars in (start, end - 60s] + bar at end (must be excluded by now)
+    return makeResp(Array.from({ length: 60 }, (_, i) => ({ t: start / 1000 + i * 60, c: i === 0 ? "-0.5" : "0.001" })));
+  }
+  if (url.includes("/candlesticks?")) {
+    if (/[?&]limit=/.test(url) && /[?&]from=/.test(url) && /[?&]to=/.test(url)) {
+      return makeResp({ label: "INVALID_PARAM_VALUE", message: "limit and from and to cannot be present at the same time" }, 400);
+    }
+    const isMark = /[?&]contract=mark_/.test(url);
+    return makeResp(Array.from({ length: 60 }, (_, i) => ({
+      t: start / 1000 + i * 60,
+      c: isMark ? (i === 59 ? "104" : "101") : "100",
+    })));
+  }
+  return makeResp({}, 404);
+};
+invalidateExchangeCache();
+const nat = await fetchExchange("gate", "BTC");
+mode = "proxy";
+invalidateExchangeCache();
+const prx = await fetchExchange("gate", "BTC");
+emit({ nat, prx, nativeUrls, proxyUrls });
+"""
+        d = run_js_harness(body)
+        # Native: keeps limit=1000 and excludes t=start (-0.5)
+        self.assertTrue(any("premium_index?" in u and "limit=1000" in u for u in d["nativeUrls"]))
+        self.assertEqual(d["nat"]["windowMode"], "end_inclusive")
+        self.assertEqual(d["nat"]["twap"]["observedCount"], 59)
+        self.assertAlmostEqual(d["nat"]["twap"]["pBarPast"], 0.001, places=12)
+        # Proxy: NO limit= with from/to; keeps slot 1 (t=start) and treats 60th forming bar (c=104 -> 0.04) as provisional!
+        candle_urls = [u for u in d["proxyUrls"] if "/candlesticks?" in u]
+        self.assertEqual(len(candle_urls), 2)
+        for u in candle_urls:
+            self.assertIn("from=", u)
+            self.assertIn("to=", u)
+            self.assertNotIn("limit=", u)
+        self.assertEqual(d["prx"]["status"], "ok")
+        self.assertTrue(d["prx"]["isDegraded"])
+        self.assertTrue(d["prx"]["isProxy"])
+        self.assertEqual(d["prx"]["windowMode"], "start_inclusive")
+        self.assertEqual(d["prx"]["twap"]["observedCount"], 59)
+        self.assertEqual(d["prx"]["twap"]["provisionalCount"], 1)
+        self.assertEqual(d["prx"]["twap"]["series"][0]["i"], 1)
+        self.assertEqual(d["prx"]["twap"]["series"][0]["ts"], 1798610400000)
+        self.assertEqual(d["prx"]["twap"]["series"][-1]["i"], 59)
+        self.assertAlmostEqual(d["prx"]["twap"]["series"][-1]["p"], 0.01, places=12)
+        self.assertAlmostEqual(d["prx"]["twap"]["provisionalPremium"], 0.04, places=12)
+
+    def test_r2_07_okx_server_clock_separation_and_norate_pause(self) -> None:
+        """Item 7: OKX uses /api/v5/public/time RTT midpoint, separates stale fr.ts (5/30/46/90s), handles invalid/high-RTT/error fallback, pauses noRate."""
+        body = """
+const start = 1798610400000;
+const end = start + 3600000;
+const baseNow = start + 59 * 60000 + 5000;
+const lags = [5000, 30000, 46000, 90000];
+const lagResults = [];
+for (const lag of lags) {
+  let callIdx = 0;
+  Date.now = () => baseNow;
+  invalidateExchangeCache("okx");
+  globalThis.fetch = async (url) => {
+    if (url.includes("/public/time")) {
+      return makeResp({ code: "0", data: [{ ts: String(baseNow + 500) }] });
+    }
+    if (url.includes("/public/funding-rate")) {
+      return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(baseNow + 500 - lag) }] });
+    }
+    if (url.includes("/public/premium-history")) {
+      return makeResp({ code: "0", data: Array.from({ length: 59 }, (_, i) => ({ ts: String(start + i * 60000 + 1000), premium: "0.001" })) });
+    }
+    return makeResp({}, 404);
+  };
+  const r = await fetchExchange("okx", "BTC");
+  lagResults.push({ lag, offset: r.clockOffsetMs, source: r.timeSource, quoteLagMs: r.quoteLagMs, observed: r.twap.observedCount, countdownSec: Math.floor((r.tEndMs - (baseNow + r.clockOffsetMs)) / 1000) });
+}
+
+// RTT midpoint test: t0=baseNow, t1=baseNow+400 -> mid=baseNow+200; serverTs=baseNow+700 -> offset=+500 (not +700/+300)
+let tickToggle = 0;
+Date.now = () => {
+  // fetchJsonWithMeta calls Date.now() for reqStart, fetchVenueClock calls t0/t1, etc.
+  // Use predictable ramp ONLY inside /public/time.
+  return baseNow + tickToggle;
+};
+invalidateExchangeCache("okx");
+globalThis.fetch = async (url) => {
+  if (url.includes("/public/time")) {
+    tickToggle = 0;
+    const origNow = Date.now;
+    let calls = 0;
+    Date.now = () => { calls++; return baseNow + (calls >= 2 ? 400 : 0); };
+    const resp = makeResp({ code: "0", data: [{ ts: String(baseNow + 700) }] });
+    const origJson = resp.json;
+    resp.json = async () => { Date.now = () => baseNow + 400; return origJson(); };
+    return resp;
+  }
+  if (url.includes("/public/funding-rate")) {
+    return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(baseNow - 46000) }] });
+  }
+  if (url.includes("/public/premium-history")) {
+    return makeResp({ code: "0", data: [{ ts: String(start + 1000), premium: "0.001" }] });
+  }
+  return makeResp({}, 404);
+};
+const rttRes = await fetchExchange("okx", "BTC");
+
+// Invalid timestamp -> fallback to HTTP Date + isolated noRate pause with FULL 59/59 valid bars
+const full59 = Array.from({ length: 59 }, (_, i) => ({ ts: String(start + i * 60000 + 1000), premium: "0.001" }));
+Date.now = () => baseNow;
+invalidateExchangeCache("okx");
+globalThis.fetch = async (url) => {
+  if (url.includes("/public/time")) return makeResp({ code: "0", data: [{ ts: "bad-ts" }] });
+  if (url.includes("/public/funding-rate")) return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "noRate", method: "current_period", ts: String(baseNow - 60000) }] }, 200, { Date: new Date(baseNow + 2000).toUTCString() });
+  if (url.includes("/public/premium-history")) return makeResp({ code: "0", data: full59 });
+  return makeResp({}, 404);
+};
+const noRateRes = await fetchExchange("okx", "BTC");
+const noRatePred = evaluateMarketPrediction({ ...noRateRes, ...noRateRes.twap });
+
+// High RTT (>10s) -> must NOT trust /public/time midpoint; falls back to HTTP Date from /public/time
+Date.now = () => baseNow;
+invalidateExchangeCache("okx");
+globalThis.fetch = async (url) => {
+  if (url.includes("/public/time")) {
+    let calls = 0;
+    Date.now = () => { calls++; return baseNow + (calls >= 2 ? 12000 : 0); };
+    const resp = makeResp({ code: "0", data: [{ ts: String(baseNow + 90000) }] }, 200, { Date: new Date(baseNow + 8000).toUTCString() });
+    const origJson = resp.json;
+    resp.json = async () => { Date.now = () => baseNow + 12000; return origJson(); };
+    return resp;
+  }
+  if (url.includes("/public/funding-rate")) return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(baseNow) }] });
+  if (url.includes("/public/premium-history")) return makeResp({ code: "0", data: full59 });
+  return makeResp({}, 404);
+};
+const highRttRes = await fetchExchange("okx", "BTC");
+
+// /public/time HTTP 503 with funding-rate Date header -> http-date; without Date -> local (offset 0)
+Date.now = () => baseNow;
+invalidateExchangeCache("okx");
+globalThis.fetch = async (url) => {
+  if (url.includes("/public/time")) return makeResp({ code: "50001", msg: "down" }, 503);
+  if (url.includes("/public/funding-rate")) return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(baseNow - 46000) }] }, 200, { Date: new Date(baseNow + 3000).toUTCString() });
+  if (url.includes("/public/premium-history")) return makeResp({ code: "0", data: full59 });
+  return makeResp({}, 404);
+};
+const errDateRes = await fetchExchange("okx", "BTC");
+
+Date.now = () => baseNow;
+invalidateExchangeCache("okx");
+globalThis.fetch = async (url) => {
+  if (url.includes("/public/time")) return makeResp({ code: "50001", msg: "down" }, 503);
+  if (url.includes("/public/funding-rate")) return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(baseNow - 46000) }] });
+  if (url.includes("/public/premium-history")) return makeResp({ code: "0", data: full59 });
+  return makeResp({}, 404);
+};
+const errLocalRes = await fetchExchange("okx", "BTC");
+
+emit({ lagResults, rttOffset: rttRes.clockOffsetMs, rttSource: rttRes.timeSource, noRateRes, noRatePred, highRttRes, errDateRes, errLocalRes });
+"""
+        d = run_js_harness(body)
+        for row in d["lagResults"]:
+            self.assertEqual(row["source"], "exchange-time")
+            self.assertEqual(row["offset"], 500)
+            self.assertEqual(row["quoteLagMs"], row["lag"])
+            self.assertEqual(row["observed"], 59)
+            self.assertEqual(row["countdownSec"], 54)  # identical regardless of fr.ts lag!
+        self.assertEqual(d["rttSource"], "exchange-time")
+        self.assertEqual(d["rttOffset"], 500)
+        self.assertEqual(d["noRateRes"]["timeSource"], "http-date")
+        self.assertEqual(d["noRateRes"]["twap"]["observedCount"], 59)
+        self.assertFalse(d["noRateRes"]["twap"]["dataSufficient"])
+        self.assertIn("noRate", d["noRateRes"]["twap"]["pauseReason"])
+        self.assertIsNone(d["noRatePred"]["fPred"])
+        self.assertEqual(d["noRatePred"]["statusCode"], "insufficient")
+        # High-RTT (>10s) must reject midpoint offset and fall back to HTTP Date from /public/time (reqMid=baseNow+6000, Date=baseNow+8000 -> +2000)
+        self.assertEqual(d["highRttRes"]["timeSource"], "http-date")
+        self.assertEqual(d["highRttRes"]["clockOffsetMs"], 2000)
+        # /public/time 503 fallbacks
+        self.assertEqual(d["errDateRes"]["timeSource"], "http-date")
+        self.assertEqual(d["errDateRes"]["clockOffsetMs"], 3000)
+        self.assertEqual(d["errLocalRes"]["timeSource"], "local")
+        self.assertEqual(d["errLocalRes"]["clockOffsetMs"], 0)
+
+    def test_r2_08_okx_fallback_six_col_confirm_matrix(self) -> None:
+        """Item 8: All 6 confirm cases + malformed/missing confirm row."""
+        body = """
+const start = 1798610400000;
+const end = start + 3600000;
+const now = start + 3 * 60000 + 5000;
+Date.now = () => now;
+const cases = [
+  { name: "both_1", mark: [[start, "0", "0", "0", "101", "1"]], idx: [[start, "0", "0", "0", "100", "1"]], expObs: 1, expProv: 0 },
+  { name: "mark0_idx1", mark: [[start, "0", "0", "0", "101", "0"]], idx: [[start, "0", "0", "0", "100", "1"]], expObs: 0, expProv: 1 },
+  { name: "mark1_idx0", mark: [[start, "0", "0", "0", "101", "1"]], idx: [[start, "0", "0", "0", "100", "0"]], expObs: 0, expProv: 1 },
+  { name: "both_0", mark: [[start, "0", "0", "0", "101", "0"]], idx: [[start, "0", "0", "0", "100", "0"]], expObs: 0, expProv: 1 },
+  { name: "past_boundary_still_0", mark: [[start, "0", "0", "0", "101", "0"]], idx: [[start, "0", "0", "0", "100", "0"]], expObs: 0, expProv: 1 },
+  { name: "mismatched_ts", mark: [[start, "0", "0", "0", "101", "1"]], idx: [[start + 60000, "0", "0", "0", "100", "1"]], expObs: 0, expProv: 0 },
+  { name: "missing_confirm_past_close", mark: [[start, "0", "0", "0", "101"]], idx: [[start, "0", "0", "0", "100"]], expObs: 1, expProv: 0 },
+  { name: "missing_confirm_unclosed", mark: [[start + 180000, "0", "0", "0", "101"]], idx: [[start + 180000, "0", "0", "0", "100"]], expObs: 0, expProv: 1 },
+  { name: "malformed_confirm_abc_past_close", mark: [[start, "0", "0", "0", "101", "abc"]], idx: [[start, "0", "0", "0", "100", "1"]], expObs: 1, expProv: 0 },
+  { name: "malformed_confirm_2_unclosed", mark: [[start + 180000, "0", "0", "0", "101", "2"]], idx: [[start + 180000, "0", "0", "0", "100", "1"]], expObs: 0, expProv: 1 },
+];
+const out = [];
+for (const c of cases) {
+  invalidateExchangeCache("okx");
+  globalThis.fetch = async (url) => {
+    if (url.includes("/public/time")) return makeResp({ code: "0", data: [{ ts: String(now) }] });
+    if (url.includes("/public/funding-rate")) return makeResp({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(now) }] });
+    if (url.includes("/public/premium-history")) return makeResp({ code: "50001", msg: "down" }, 503);
+    if (url.includes("mark-price-candles")) return makeResp({ code: "0", data: c.mark.map(r => r.map(String)) });
+    if (url.includes("index-candles")) return makeResp({ code: "0", data: c.idx.map(r => r.map(String)) });
+    return makeResp({}, 404);
+  };
+  const r = await fetchExchange("okx", "BTC");
+  out.push({ name: c.name, obs: r.twap.observedCount, prov: r.twap.provisionalCount, expObs: c.expObs, expProv: c.expProv, isProxy: r.isProxy });
+}
+emit(out);
+"""
+        for row in run_js_harness(body):
+            with self.subTest(case=row["name"]):
+                self.assertTrue(row["isProxy"])
+                self.assertEqual(row["obs"], row["expObs"])
+                self.assertEqual(row["prov"], row["expProv"])
+
+    def test_r2_09_10_hyperliquid_cap_and_deadzone_precision(self) -> None:
+        """Items 9 & 10: symmetric cap tolerance around ±0.5% and exact deadzone display precision (>=5dp)."""
+        body = """
+const now = 1798610400000 + 589 * 5000;
+const vals = [0.0049990, 0.0049995, 0.0049999, 0.0050000, -0.0049990, -0.0049995, -0.0049999, -0.0050000];
+const capChecks = vals.map(f => {
+  const st = computeHyperliquidState(f, 0.0, now);
+  const roundtrip = computeFundingFromPbar(st.pBarPast, 1, 0.0001, -0.005, 0.005);
+  return { f, isCapped: st.isCapped, boundOp: st.pBarPastBoundOp, roundtrip };
+});
+const dzChecks = [];
+for (let t = 0; t <= 14; t++) {
+  const p = -0.000347 + t * 1e-7;
+  const st = computeHyperliquidState(0.0000125, p, now);
+  const pr = evaluateMarketPrediction({ ...st, isHyperliquid: true, hlDeadzone: true });
+  dzChecks.push({ p, fPred: pr.fPred, range: pr.fPredRange });
+}
+emit({ capChecks, dzChecks });
+"""
+        d = run_js_harness(body)
+        for row in d["capChecks"]:
+            with self.subTest(f=row["f"]):
+                expected_cap = abs(row["f"]) == 0.005
+                self.assertEqual(row["isCapped"], expected_cap)
+                if not expected_cap:
+                    self.assertIsNone(row["boundOp"])
+                    self.assertAlmostEqual(row["roundtrip"], row["f"], places=12)
+                else:
+                    self.assertEqual(row["boundOp"], ">=" if row["f"] > 0 else "<=")
+        for row in d["dzChecks"]:
+            self.assertEqual(row["fPred"], 0.0000125)
+            self.assertEqual(row["range"], [0.0000125, 0.0000125])
+
+        # Verify UI renders HL >=5 decimal places (+0.00125%) without mismatched [0.0012%, 0.0012%]
+        hl_ui = f"""
+globalThis.fetch = async (url) => {{
+  if (url.includes("hyperliquid.xyz/info")) {{
+    return {{ ok: true, status: 200, headers: {{ get() {{ return null; }} }}, async json() {{
+      return [{{ universe: [{{ name: "BTC" }}] }}, [{{ funding: "0.0000125", premium: "-0.0003469" }}]];
+    }} }};
+  }}
+  return {{ ok: false, status: 404, headers: {{ get() {{ return null; }} }}, async json() {{ return {{}}; }} }};
+}};
+getEl("symbol-input").value = "BTC";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 20; i++) await tick();
+const hlRow = getEl("matrix-body").children.find(r => r.dataset?.exchangeId === "hyperliquid");
+globalThis.__extra = {{ hlText: hlRow.textContent }};
+"""
+        hl_text = run_app_scenario("", hl_ui)["extra"]["hlText"]
+        self.assertIn("+0.00125%", hl_text)
+        self.assertNotIn("[+0.0012%", hl_text)
+        self.assertNotIn("[+0.00125%, +0.00125%]", hl_text)
+
+        # Verify flipped boundOp rounding soundness on HL capped (k=300, wRem=420):
+        # neg-capped (-0.005): pCap=+9.835714% with >= MUST floor to +9.8357% (real >= displayed)
+        # pos-capped (+0.005): pFloor=-9.835714% with <= MUST ceil to -9.8357% (real <= displayed)
+        hl_flip_now = 1798610400000 + 300 * 5000
+        hl_flip_ui = """
+globalThis.fetch = async (url) => {
+  if (url.includes("hyperliquid.xyz/info")) {
+    return { ok: true, status: 200, headers: { get() { return null; } }, async json() {
+      return [{ universe: [{ name: "NEG" }, { name: "POS" }] }, [
+        { funding: "-0.005", premium: "-0.06" },
+        { funding: "0.005", premium: "0.06" },
+      ]];
+    } };
+  }
+  return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+};
+getEl("symbol-input").value = "NEG";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 20; i++) await tick();
+const negRow = getEl("matrix-body").children.find(r => r.dataset?.exchangeId === "hyperliquid");
+negRow.dispatch("click");
+await tick();
+const negText = getEl("matrix-body").children.filter(r => r.dataset?.exchangeId === "hyperliquid").map(r => r.textContent).join("\\n");
+getEl("symbol-input").value = "POS";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 20; i++) await tick();
+const posRow = getEl("matrix-body").children.find(r => r.dataset?.exchangeId === "hyperliquid");
+posRow.dispatch("click");
+await tick();
+const posText = getEl("matrix-body").children.filter(r => r.dataset?.exchangeId === "hyperliquid").map(r => r.textContent).join("\\n");
+globalThis.__extra = { negText, posText };
+"""
+        flip = run_app_scenario("", hl_flip_ui, now_ms=hl_flip_now)["extra"]
+        self.assertIn("正 >= +9.8357%", flip["negText"])
+        self.assertIn("正满临界 P_cap（保守下限）", flip["negText"])
+        self.assertIn("负 <= -9.8357%", flip["posText"])
+        self.assertIn("负满临界 P_floor（保守上限）", flip["posText"])
+
+    def test_r2_11_critical_premium_conservative_roundtrip_and_svg(self) -> None:
+        """Item 11: Conservative displayed critical values ALWAYS trigger cap/floor when plugged back into independent formula, plus nearSettlement=6dp and roundBoundPct containment."""
+        driver = f"""
+import {{ evaluateMarketPrediction, getCriticalDigits, roundCriticalPct, roundBoundPct }} from "{MATH_JS_URI}";
+import {{ renderPremiumSvg }} from "{SVG_JS_URI}";
+const checks = [];
+for (const near of [false, true]) {{
+  for (const N of [1, 2, 4, 8]) {{
+    for (const I of [0, 0.0001]) {{
+      for (const B of [0.00025, 0.003, 0.02]) {{
+        for (const a of [0, 0.5, 0.98]) {{
+          for (const p of [-0.1, 0, 0.1]) {{
+            const ev = evaluateMarketPrediction({{
+              intervalHours: N, interest8h: I, fMin: -B, fMax: B,
+              wTot: 1000, wPast: a * 1000, wRem: 1000 * (1 - a), sPast: p * a * 1000, pNow: 0,
+            }});
+            const dc = getCriticalDigits(ev.pCap, near);
+            const df = getCriticalDigits(ev.pFloor, near);
+            checks.push({{
+              near, N, I, B, a, p, dc, df,
+              rc: roundCriticalPct(ev.pCap, "cap", dc) / 100,
+              rf: roundCriticalPct(ev.pFloor, "floor", df) / 100,
+            }});
+          }}
+        }}
+      }}
+    }}
+  }}
+}}
+const svg = renderPremiumSvg({{
+  series: [{{ ts: 1798610400000, p: 0.001 }}, {{ ts: 1798610460000, p: 0.002 }}],
+  pBarPast: 0.0015, pNow: 0.002, pBarUpper: 0.0405, pBarLower: -0.0405,
+  tStartMs: 1798610400000, tEndMs: 1798614000000, mode: "full",
+}});
+const tinyCap = roundCriticalPct(1e-7, "cap", 4);
+const tinyFlr = roundCriticalPct(-1e-7, "floor", 4);
+const nearDigits = getCriticalDigits(0.123456, true);
+const boundLow = roundBoundPct(-0.00010000000000005, "low", 2) / 100;
+const boundHigh = roundBoundPct(0.00010000000000005, "high", 2) / 100;
+const out = JSON.stringify({{ checks, svg, tinyCap, tinyFlr, nearDigits, boundLow, boundHigh }});
+if (typeof print === "function") print(out); else console.log(out);
+"""
+        _, d = vf.run_js_module(driver, timeout=20)
+        for c in d["checks"]:
+            p_bar_cap = (c["p"] * c["a"] * 1000 + 1000 * (1 - c["a"]) * c["rc"]) / 1000
+            p_bar_flr = (c["p"] * c["a"] * 1000 + 1000 * (1 - c["a"]) * c["rf"]) / 1000
+            self.assertEqual(independent_rate(p_bar_cap, c["N"], c["I"], -c["B"], c["B"]), c["B"])
+            self.assertEqual(independent_rate(p_bar_flr, c["N"], c["I"], -c["B"], c["B"]), -c["B"])
+        self.assertGreater(d["tinyCap"], 0)
+        self.assertLess(d["tinyFlr"], 0)
+        self.assertEqual(d["nearDigits"], 6)
+        self.assertLessEqual(d["boundLow"], -0.00010000000000005)
+        self.assertGreaterEqual(d["boundHigh"], 0.00010000000000005)
+        self.assertIn("+4.0500%", d["svg"])
+        self.assertIn("-4.0500%", d["svg"])
+
+    def test_r2_12_scenario_labels_kpi_and_thresholds_unchanged(self) -> None:
+        """Item 12: Live vs scenario status labels, KPI heading switches to 推演满费率, thresholds invariant, delta distinguished."""
+        actions = f"""
+const tEnd = {FIXED_NOW_MS} + 1800000;
+const tStart = tEnd - 3600000;
+globalThis.fetch = async (url) => {{
+  const mk = (d) => ({{ ok: true, status: 200, headers: {{ get() {{ return null; }} }}, async json() {{ return d; }} }});
+  if (!url.includes("binance.com")) return mk({{}}, false, 404);
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({{ serverTime: {FIXED_NOW_MS} }});
+  if (url.includes("exchangeInfo")) return mk({{ symbols: [{{ symbol: "SIMUSDT", baseAsset: "SIM", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }}] }});
+  if (url.includes("fundingInfo")) return mk([{{ symbol: "SIMUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" }}]);
+  if (url.includes("premiumIndex?")) return mk({{ symbol: "SIMUSDT", interestRate: "0.0001", time: {FIXED_NOW_MS}, nextFundingTime: tEnd }});
+  if (url.includes("premiumIndexKlines?")) {{
+    return mk(Array.from({{ length: 30 }}, (_, i) => [tStart + i * 60000, "0", "0", "0", "0.20", "0", tStart + (i + 1) * 60000 - 1]));
+  }}
+  return mk([]);
+}};
+getEl("symbol-input").value = "SIM";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 25; z++) await tick();
+const liveLabel = getEl("kpi-capped-label").textContent;
+const liveRow = getEl("matrix-body").children[0].textContent;
+getEl("scenario-input").value = "20";
+getEl("scenario-input").dispatch("input");
+await tick();
+const simPosLabel = getEl("kpi-capped-label").textContent;
+const simPosRow = getEl("matrix-body").children[0].textContent;
+getEl("scenario-input").value = "-52.1001";
+getEl("scenario-input").dispatch("input");
+await tick();
+getEl("matrix-body").children[0].dispatch("click");
+await tick();
+const simNegRow = getEl("matrix-body").children[0].textContent;
+const simDrawer = getEl("matrix-body").children[1].textContent;
+globalThis.__extra = {{ liveLabel, liveRow, simPosLabel, simPosRow, simNegRow, simDrawer }};
+"""
+        d = run_app_scenario("", actions)["extra"]
+        self.assertEqual(d["liveLabel"], "预计满费率")
+        self.assertEqual(d["simPosLabel"], "推演满费率")
+        self.assertIn("按当前溢价预计正满", d["liveRow"])
+        self.assertIn("按假设溢价预计正满", d["simPosRow"])
+        self.assertIn("按假设溢价预计负满", d["simNegRow"])
+        self.assertNotIn("按当前溢价预计", d["simPosRow"])
+        self.assertNotIn("按当前溢价预计", d["simNegRow"])
+        self.assertIn("距假设差", d["simPosRow"])
+        # Critical thresholds invariant across live vs simulated modes
+        for tok in ("正 ≥ +12.1000%", "负 ≤ -52.1001%"):
+            self.assertIn(tok, d["liveRow"])
+            self.assertIn(tok, d["simPosRow"])
+            self.assertIn(tok, d["simNegRow"])
+        # Drawer distinguishes live vs assumed deltas
+        self.assertIn("距当前溢价 (正/负)", d["simDrawer"])
+        self.assertIn("距假设溢价 (正/负)", d["simDrawer"])
+
+    def test_r2_14_symbol_switch_and_auto_refresh_concurrency(self) -> None:
+        """Item 14: Stale rollover fetch after symbol switch, 30s auto-refresh, or manual refresh must NOT pollute or deadlock rollover."""
+        actions = """
+const tEnd = 1797854400000;
+let now = tEnd - 55000;
+Date.now = () => now;
+let resolveSlowRollover;
+let resolveAutoRefresh;
+let resolveManualRefresh;
+let bnOldCalls = 0;
+let bnAutoCalls = 0;
+let mode = "switch";
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [
+    { symbol: "OLDUSDT", baseAsset: "OLD", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" },
+    { symbol: "NEWUSDT", baseAsset: "NEW", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" },
+    { symbol: "AUTUSDT", baseAsset: "AUT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" },
+  ] });
+  if (url.includes("fundingInfo")) return mk([
+    { symbol: "OLDUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" },
+    { symbol: "NEWUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" },
+    { symbol: "AUTUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" },
+  ]);
+  if (url.includes("premiumIndex?symbol=OLDUSDT")) {
+    bnOldCalls++;
+    if (bnOldCalls === 2) {
+      return new Promise(r => { resolveSlowRollover = () => r(mk({ symbol: "OLDUSDT", interestRate: "0.0001", time: now, nextFundingTime: tEnd + 3600000 })); });
+    }
+    return mk({ symbol: "OLDUSDT", interestRate: "0.0001", time: now, nextFundingTime: tEnd });
+  }
+  if (url.includes("premiumIndex?symbol=NEWUSDT")) {
+    return mk({ symbol: "NEWUSDT", interestRate: "0.0001", time: now, nextFundingTime: tEnd + 7200000 });
+  }
+  if (url.includes("premiumIndex?symbol=AUTUSDT")) {
+    bnAutoCalls++;
+    if (mode === "auto_stale_rollover") {
+      // call 1: initial (tEnd), call 2: slow rollover (stale tEnd, resolved late), call 3: 30s auto-refresh (new tEnd+3600000)
+      if (bnAutoCalls === 2) {
+        return new Promise(r => { resolveAutoRefresh = () => r(mk({ symbol: "AUTUSDT", interestRate: "0.0001", time: now, nextFundingTime: tEnd })); });
+      }
+      if (bnAutoCalls === 3) {
+        return new Promise(r => { resolveManualRefresh = () => r(mk({ symbol: "AUTUSDT", interestRate: "0.0001", time: now, nextFundingTime: tEnd + 3600000 })); });
+      }
+    }
+    return mk({ symbol: "AUTUSDT", interestRate: "0.0001", time: now, nextFundingTime: bnAutoCalls >= 5 ? tEnd + 7200000 : (bnAutoCalls >= 3 ? tEnd + 3600000 : tEnd) });
+  }
+  if (url.includes("premiumIndexKlines?")) {
+    const sym = url.includes("OLDUSDT") ? "OLD" : (url.includes("NEWUSDT") ? "NEW" : "AUT");
+    const start = sym === "OLD" ? tEnd - 3600000 : (sym === "NEW" ? tEnd + 3600000 : (bnAutoCalls >= 5 ? tEnd + 3600000 : (bnAutoCalls >= 3 ? tEnd : tEnd - 3600000)));
+    return mk(Array.from({ length: sym === "AUT" && bnAutoCalls === 1 ? 59 : 4 }, (_, i) => [start + i * 60000, "0", "0", "0", sym === "OLD" ? "-0.20" : "0.0", "0", start + (i + 1) * 60000 - 1]));
+  }
+  return mk([]);
+};
+// Case A: symbol switch OLD -> NEW drops late OLD rollover
+getEl("symbol-input").value = "OLD";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 25; z++) await tick();
+now = tEnd + 1000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+for (let z = 0; z < 10; z++) await tick();
+getEl("symbol-input").value = "NEW";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 25; z++) await tick();
+resolveSlowRollover();
+for (let z = 0; z < 25; z++) await tick();
+const afterSwitchSymbol = getEl("kpi-symbol").textContent;
+const afterSwitchRow = getEl("matrix-body").children[0].textContent;
+
+// Case B: 30s auto-refresh during in-flight rollover supersedes rollover without duplicate tick fetch
+mode = "auto_stale_rollover";
+now = tEnd - 55000;
+getEl("symbol-input").value = "AUT";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 25; z++) await tick();
+getEl("auto-refresh-toggle").checked = true;
+getEl("auto-refresh-toggle").dispatch("change");
+now = tEnd + 1000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn(); // starts slow rollover call #2
+for (let z = 0; z < 10; z++) await tick();
+const callsBeforeAuto = bnAutoCalls;
+for (const it of INTERVALS) if (it.ms === 30000) it.fn(); // 30s auto-refresh starts call #3
+for (let z = 0; z < 10; z++) await tick();
+const callsDuringAuto = bnAutoCalls;
+// Tick past 5s backoff WHILE auto-refresh call #3 is still in flight -> MUST NOT spawn duplicate call #4!
+now = tEnd + 7000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+for (let z = 0; z < 10; z++) await tick();
+const callsAfterTickDuringAuto = bnAutoCalls;
+// Finish auto-refresh call #3 (new period tEnd+3600000), THEN finish stale rollover call #2 (old tEnd)
+resolveManualRefresh();
+for (let z = 0; z < 25; z++) await tick();
+resolveAutoRefresh();
+for (let z = 0; z < 25; z++) await tick();
+const afterAutoRow = getEl("matrix-body").children[0].textContent;
+
+// Case C: manual refresh during active rollover (tEnd+3600000 expired -> call #4 returns old tEnd+3600000, then next tick call #5 rolls to tEnd+7200000)
+now = tEnd + 3600000 + 1000;
+getEl("refresh-btn").dispatch("click"); // call #4 (monotonic: stays at tEnd+3600000, never regresses)
+for (let z = 0; z < 25; z++) await tick();
+now = tEnd + 3600000 + 2000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn(); // call #5 -> rolls cleanly to tEnd+7200000
+for (let z = 0; z < 25; z++) await tick();
+const afterManualRow = getEl("matrix-body").children[0].textContent;
+
+globalThis.__extra = { afterSwitchSymbol, afterSwitchRow, callsBeforeAuto, callsDuringAuto, callsAfterTickDuringAuto, afterAutoRow, afterManualRow };
+"""
+        d = run_app_scenario("", actions)["extra"]
+        self.assertEqual(d["afterSwitchSymbol"], "NEW")
+        self.assertIn("NEWUSDT", d["afterSwitchRow"])
+        self.assertNotIn("OLDUSDT", d["afterSwitchRow"])
+        # Auto-refresh fired call #3; tick during in-flight auto-refresh did NOT spawn duplicate call #4!
+        self.assertEqual(d["callsBeforeAuto"], 2)
+        self.assertEqual(d["callsDuringAuto"], 3)
+        self.assertEqual(d["callsAfterTickDuringAuto"], 3)
+        # Stale rollover resolution MUST NOT revert auto-refresh's new cycle!
+        self.assertIn("预测 +0.0013%", d["afterAutoRow"])
+        self.assertNotIn("已过期", d["afterAutoRow"])
+        # Manual refresh did not deadlock rollover tracker
+        self.assertIn("AUTUSDT", d["afterManualRow"])
+        self.assertIn("00:59:58", d["afterManualRow"])
+
+    def test_r2_16_runsearch_error_retry_button_not_stuck_disabled(self) -> None:
+        """Round 3 MEDIUM regression: erroring slowest row in initial runSearch & silent rollover manual refresh must re-enable Retry button."""
+        # Path 1: initial runSearch("BTC") where OKX resolves last with HTTP 503
+        act_initial = """
+const findBtn = (node, id) => {
+  if (!node) return null;
+  if (node.dataset && node.dataset.retryId === id) return node;
+  for (const ch of (node.children || [])) {
+    const found = findBtn(ch, id);
+    if (found) return found;
+  }
+  return null;
+};
+let resolveOkxErr;
+let okxCalls = 0;
+globalThis.fetch = async (url) => {
+  const mk = (d, ok = true, status = 200) => ({ ok, status, headers: { get() { return null; } }, async json() { return d; } });
+  if (url.includes("okx.com/api/v5/public/funding-rate")) {
+    okxCalls += 1;
+    if (okxCalls === 1) {
+      return new Promise((r) => { resolveOkxErr = () => r(mk({ code: "50001", msg: "down" }, false, 503)); });
+    }
+    return mk({ code: "0", data: [{ instId: "BTC-USDT-SWAP", fundingTime: String(1797854400000), prevFundingTime: String(1797850800000), nextFundingTime: String(1797858000000), fundingRate: "0.0001", minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", formulaType: "withRate", method: "current_period", ts: String(Date.now()) }] });
+  }
+  if (url.includes("okx.com/api/v5/public/time")) return mk({ code: "0", data: [{ ts: String(Date.now()) }] });
+  if (url.includes("okx.com/api/v5/public/premium-history")) return mk({ code: "0", data: [] });
+  return mk({}, false, 404);
+};
+getEl("symbol-input").value = "BTC";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 20; z++) await tick();
+resolveOkxErr();
+for (let z = 0; z < 25; z++) await tick();
+const okxRow = getEl("matrix-body").children.find((r) => r.dataset?.exchangeId === "okx");
+const hlRow = getEl("matrix-body").children.find((r) => r.dataset?.exchangeId === "hyperliquid");
+const okxBtn = findBtn(okxRow, "okx");
+const beforeClick = {
+  okxCalls,
+  btnText: okxBtn?.textContent,
+  disabledProp: okxBtn?.disabled,
+  disabledAttr: okxBtn?.attrs?.disabled ?? null,
+  refreshDisabled: getEl("refresh-btn").disabled,
+  hlRowText: hlRow?.textContent || "",
+};
+okxBtn.dispatch("click");
+for (let z = 0; z < 25; z++) await tick();
+globalThis.__extra = { beforeClick, afterClickOkxCalls: okxCalls };
+"""
+        d1 = run_app_scenario("", act_initial)["extra"]
+        self.assertEqual(d1["beforeClick"]["okxCalls"], 1)
+        self.assertEqual(d1["beforeClick"]["btnText"], "重试")
+        self.assertFalse(d1["beforeClick"]["disabledProp"])
+        self.assertIsNone(d1["beforeClick"]["disabledAttr"])
+        self.assertFalse(d1["beforeClick"]["refreshDisabled"])
+        self.assertEqual(d1["afterClickOkxCalls"], 2)
+        # Round 3 LOW #2 check: Hyperliquid error row retains its Tier 3 label
+        self.assertIn("Tier 3 实时反推", d1["beforeClick"]["hlRowText"])
+
+        # Path 2: silent manual refresh (refresh-btn) during active Binance rollover returns HTTP 503
+        act_silent = """
+const findBtn = (node, id) => {
+  if (!node) return null;
+  if (node.dataset && node.dataset.retryId === id) return node;
+  for (const ch of (node.children || [])) {
+    const found = findBtn(ch, id);
+    if (found) return found;
+  }
+  return null;
+};
+const tEnd = 1797854400000;
+let now = tEnd - 55000;
+Date.now = () => now;
+let piCalls = 0;
+globalThis.fetch = async (url) => {
+  const mk = (d, ok = true, status = 200) => ({ ok, status, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("binance.com")) return mk({}, false, 404);
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "BTWUSDT", baseAsset: "BTW", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "BTWUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" }]);
+  if (url.includes("premiumIndex?")) {
+    piCalls += 1;
+    if (piCalls >= 2) return mk({}, false, 503);
+    return mk({ symbol: "BTWUSDT", interestRate: "0.0001", time: now, nextFundingTime: tEnd });
+  }
+  if (url.includes("premiumIndexKlines?")) {
+    return mk(Array.from({ length: 59 }, (_, i) => [tEnd - 3600000 + i * 60000, "0", "0", "0", "-0.18", "0", tEnd - 3600000 + (i + 1) * 60000 - 1]));
+  }
+  if (url.includes("fundingRate?")) return mk([]);
+  return mk({}, false, 404);
+};
+getEl("symbol-input").value = "BTW";
+getEl("search-form").dispatch("submit");
+for (let z = 0; z < 25; z++) await tick();
+now = tEnd + 1000;
+for (const it of INTERVALS) if (it.ms === 1000) it.fn(); // creates active rollover tracker & fails with 503
+for (let z = 0; z < 25; z++) await tick();
+const bnRowTick = getEl("matrix-body").children.find((r) => r.dataset?.exchangeId === "binance");
+const tickBtn = findBtn(bnRowTick, "binance");
+const afterTick = { text: tickBtn?.textContent, disabledProp: tickBtn?.disabled, disabledAttr: tickBtn?.attrs?.disabled ?? null };
+// Now trigger silent manual refresh while rollover tracker is active -> returns HTTP 503
+getEl("refresh-btn").dispatch("click");
+for (let z = 0; z < 25; z++) await tick();
+const bnRowRefresh = getEl("matrix-body").children.find((r) => r.dataset?.exchangeId === "binance");
+const refreshBtn = findBtn(bnRowRefresh, "binance");
+globalThis.__extra = {
+  afterTick,
+  afterRefresh: {
+    text: refreshBtn?.textContent,
+    disabledProp: refreshBtn?.disabled,
+    disabledAttr: refreshBtn?.attrs?.disabled ?? null,
+    topRefreshDisabled: getEl("refresh-btn").disabled,
+    piCalls,
+  },
+};
+"""
+        d2 = run_app_scenario("", act_silent)["extra"]
+        self.assertEqual(d2["afterTick"]["text"], "重试")
+        self.assertFalse(d2["afterTick"]["disabledProp"])
+        self.assertIsNone(d2["afterTick"]["disabledAttr"])
+        self.assertEqual(d2["afterRefresh"]["text"], "重试")
+        self.assertFalse(d2["afterRefresh"]["disabledProp"])
+        self.assertIsNone(d2["afterRefresh"]["disabledAttr"])
+        self.assertFalse(d2["afterRefresh"]["topRefreshDisabled"])
+        self.assertEqual(d2["afterRefresh"]["piCalls"], 3)
+
+
 class TestStaticZeroBuildGuard(unittest.TestCase):
     def test_static_pages_layout_preserved(self) -> None:
         for rel in ("index.html", "styles.css", "js/math.js", "js/exchanges.js", "js/svg.js", "js/app.js"):
@@ -1244,8 +2118,8 @@ class TestStaticZeroBuildGuard(unittest.TestCase):
         self.assertFalse((REPO_ROOT / "package.json").exists(), "Zero-build static repo must not add package.json")
         html = (REPO_ROOT / "index.html").read_text(encoding="utf-8")
         self.assertIn('type="module"', html)
-        self.assertIn("./js/app.js?v=20261230-2", html)
-        self.assertIn("./styles.css?v=20261230-2", html)
+        self.assertIn("./js/app.js?v=20261230-3", html)
+        self.assertIn("./styles.css?v=20261230-3", html)
         app_js = (REPO_ROOT / "js" / "app.js").read_text(encoding="utf-8")
         self.assertNotIn('symbol: "INIT"', app_js)
         self.assertNotIn('|| "INIT"', app_js)

@@ -12,10 +12,10 @@
 | **Binance** | Tier 1 原生溢价(1m) | `exchangeInfo` / `fundingInfo` / `premiumIndex` / `premiumIndexKlines` / `fundingRate` | **`1h` 等权 SMA；`>1h` 线性递增 (`w_i = i`)** | 官方 5s 采样；1h 当前以 1m 收盘值等权近似（60 点），逼近触顶时存在分钟内采样误差 |
 | **Bybit** | Tier 1 原生溢价(1m) | `instruments-info` / `tickers` / `premium-index-price-kline`（倒序重排）/ `funding/history` | **全部周期（含 `1h`）线性递增 (`w_i = i`)** | 公开 API 不返单合约基准利率，默认 0.01%/8h（零利率例外需核对官方帮助中心） |
 | **Aster** | Tier 1 原生溢价(1m) | `fundingInfo` / `exchangeInfo` / `premiumIndex` / `premiumIndexKlines` / `fundingRate` | **`1h` 等权 SMA；`>1h` 线性递增 (`w_i = i`)** | 官方 5s 采样；1h 当前以 1m 收盘值等权近似（60 点），临近封顶需注意误差 |
-| **OKX** | Tier 2 原生溢价 | `funding-rate` / `premium-history`（分页、`start <= ts < end`）；失败显式降级 Mark-Index 代理 | 线性递增 (`w_i = i`) | 支持 `formulaType`、`method=next_period`（锁定节点与可预测节点隔离）；降级代理不计入确定性汇总 |
-| **Gate** | Tier 2 原生溢价(1m) | `contracts`（日利率 `/3`）/ `premium_index`（`limit=1000`、秒级、`start < ts <= end`）；失败显式降级 Mark-Index 代理 | 线性递增 (`w_i = i`) | 自动读取特殊合约 `interest_rate`（如 `0`）；降级代理不计入确定性汇总 |
+| **OKX** | Tier 2 原生溢价 | `public/time`（RTT 中点校时）/ `funding-rate` / `premium-history`（分页、`start <= ts < end`）；失败显式降级 6 列 Mark/Index 代理（校验 `row[5]` confirm） | 线性递增 (`w_i = i`) | 支持 `method=next_period` 隔离；`formulaType=noRate` 未验证规则自动暂停预测；`fr.ts` 仅作行情滞后提示；降级代理不计入确定性汇总 |
+| **Gate** | Tier 2 原生溢价(1m) | `contracts`（日利率 `/3`）/ `premium_index`（`limit=1000`、秒级、`start < ts <= end`）；失败显式降级 Mark-Index 代理（`from`/`to` 禁传 `limit`，按开盘时间 `start <= ts < end` 且收盘后入账） | 线性递增 (`w_i = i`) | 自动读取特殊合约 `interest_rate`（如 `0`）；降级代理不计入确定性汇总 |
 | **Bitget** | Tier 2 原生溢价(1m) | API v3 `candles?type=premium&limit=1000`（不足时 `history-candles` 分页）；失败显式降级 v2 Mark-Index 代理 | 线性递增 (`w_i = i`) | 1m 收盘与子分钟采样间存在 ~0.1–1bp 残差；公开 API 不返基准利率，默认 0.01%/8h |
-| **Hyperliquid** | Tier 3 实时反推 | `POST /info` (`metaAndAssetCtxs`，按原始下标配对后过滤 `isDelisted`) | **5s 等权 SMA (`M=720`，上限 `±0.5%/h`)** | 死区 `+0.00125%/h` 输出 `[-0.04%, +0.06%]` 多解区间；封顶输出单侧保守界限；已过采样数为估算值 |
+| **Hyperliquid** | Tier 3 实时反推 | `POST /info` (`metaAndAssetCtxs`，按原始下标配对后过滤 `isDelisted`) | **5s 等权 SMA (`M=720`，上限 `±0.5%/h`)** | 封顶容差 `1e-12`（对齐 10 位小数精度）；死区精确返回 `+0.00125%/h` 并以至少 5 位小数展示；已过采样数为估算值 |
 
 ## 数学公式与边界规则
 
@@ -34,8 +34,12 @@
   - **重要说明：临界溢价是剩余整个周期所需的加权平均溢价，不是瞬间价格触及该数值就会满费率。**
 - **状态与收盘边界**：
   - 严格区分 **已收盘历史样本 (`observed`)**、**有限内部缺口前向填充 (`filled`)**、**已过缺失 (`missing`，禁止向前回填或当作未来)**、**未收盘报价 (`provisional`，仅用于实时 `P_now`)**、**未来采样 (`future`)**。
-  - 删除无统计依据的「大概率锁定」提示；改为 `正常` / `逼近正满` / `逼近负满` / `按当前溢价预计正满` / `按当前溢价预计负满` / `剩余溢价归零仍正满` / `剩余溢价归零仍负满` / `采样完成，等待结算` / `已结算` / `数据不足` / `已过期`。
-  - 倒计时归零后自动将上一周期标记为过期、失效缓存并重新拉取下一周期数据（即使未开启 30s 自动刷新）。
+  - 删除无统计依据的「大概率锁定」提示；区分实时模式（`按当前溢价预计正满` / `按当前溢价预计负满`）与推演模式（`按假设溢价预计正满` / `按假设溢价预计负满`，顶部汇总切为「推演满费率」）。
+  - 主表临界溢价默认展示 **4 位小数**（临近结算 6 位、`≥100%/1000%` 自适应缩减），显式标注 `≥` / `≤`，正满向上取整 `ceil`、负满向下取整 `floor`，确保回代情景推演一定触发满费率。
+  - **独立跨周期追踪（`rolloverTracker`）**：到结算时刻后将「上期已结算」与「成功切换下一周期」解耦；即使收到上期实结、首次 HTTP 503/超时或未开 30s 自动刷新，也按 `0s/5s/10s/20s/30s/60s` 退避重试并主动失效缓存；上期实结仅作历史展示，立即移出本期预测汇总；多次失败后提示「下一周期数据暂不可用」并低频（60s）继续恢复。
+- **1 分钟采样精度限制说明**：
+  - 实测 Binance 与 Aster 公开 `premiumIndexKlines?interval=5s` 均返回 `HTTP 400 (-1120 Invalid interval.)`，纯静态前端无法直接获取历史 5s 溢价序列，因此 1h 仍采用 1m 等权近似并在界面明确提示：`当前采用1m近似采样，实际结算可能因5s采样差异触及上下限。`（禁止放宽封顶容差或硬编码修正系数）。
+  - 后续若需逼近官方 5s 采样，可在不引入后端/数据库/付费 API 的前提下评估浏览器打开期间订阅公开 WebSocket 实时流（仅能补充开页后的高频样本，无法回填开页前历史）。
 - **初始空态**：
   - URL 无 `?symbol=` 时不默认选中任何币种、不自动发起请求；仅在用户查询、点击筹码或 URL 携带有效 `?symbol=` 时拉取数据。
 

@@ -1,11 +1,18 @@
 // Lightweight pure SVG mini-chart renderer for expanded row drawers.
 // Uses CSS custom properties strictly so dark and light themes stay consistent.
 
-function fmtPctShort(v) {
+import { getCriticalDigits, roundCriticalPct } from "./math.js?v=20261230-3";
+
+function fmtPctShort(v, side = null) {
   if (!Number.isFinite(v)) return "—";
-  const pct = v * 100;
-  if (Math.abs(pct) >= 10) return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
-  return `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
+  const digits = getCriticalDigits(v, false);
+  const out = side === "cap" || side === "floor"
+    ? roundCriticalPct(v, side, digits)
+    : v * 100;
+  const rounded = Number(out.toFixed(digits));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : out;
+  const sign = normalized > 0 ? "+" : "";
+  return `${sign}${normalized.toFixed(digits)}%`;
 }
 
 function escapeAttr(str) {
@@ -46,8 +53,8 @@ export function renderPremiumSvg({
 }) {
   const W = 620;
   const H = 196;
-  const padL = 56;
-  const padR = 84;
+  const padL = 62;
+  const padR = 116;
   const padT = 22;
   const padB = 26;
   const plotW = W - padL - padR;
@@ -116,24 +123,25 @@ export function renderPremiumSvg({
 
   // Critical lines or pinned edge badges
   const extras = [];
-  const drawThreshold = (val, label, color, isTopEdge) => {
+  const drawThreshold = (val, label, color, isTopEdge, side) => {
     if (!Number.isFinite(val)) return;
+    const formatted = fmtPctShort(val, side);
     if (val >= yMin && val <= yMax) {
       const y = yOf(val);
       extras.push(
         `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="${color}" stroke-width="1.25" stroke-dasharray="5,4" opacity="0.9" />` +
-          `<text x="${padL + plotW + 6}" y="${(y + 3.5).toFixed(1)}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace">${escapeAttr(label)} ${escapeAttr(fmtPctShort(val))}</text>`
+          `<text x="${padL + plotW + 6}" y="${(y + 3.5).toFixed(1)}" fill="${color}" font-size="9.2" font-weight="600" font-family="ui-monospace, Menlo, monospace">${escapeAttr(label)} ${escapeAttr(formatted)}</text>`
       );
     } else {
       const yText = isTopEdge ? padT + 12 : padT + plotH - 6;
       const arrow = val > yMax ? "↑" : "↓";
       extras.push(
-        `<text x="${padL + 6}" y="${yText}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace">${arrow} ${escapeAttr(label)} ${escapeAttr(fmtPctShort(val))}（超出视图）</text>`
+        `<text x="${padL + 6}" y="${yText}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace">${arrow} ${escapeAttr(label)} ${escapeAttr(formatted)}（超出视图）</text>`
       );
     }
   };
-  drawThreshold(pBarUpper, "正满线", "var(--pos)", true);
-  drawThreshold(pBarLower, "负满线", "var(--neg)", false);
+  drawThreshold(pBarUpper, "正满线", "var(--pos)", true, "cap");
+  drawThreshold(pBarLower, "负满线", "var(--neg)", false, "floor");
 
   // Hyperliquid deadzone band [-0.04%, +0.06%]
   let deadzoneBand = "";

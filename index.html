@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=20261230-2" />
+  <link rel="stylesheet" href="./styles.css?v=20261230-3" />
 </head>
 <body>
   <div class="app-shell">
@@ -101,7 +101,7 @@
             <input
               type="number"
               id="scenario-input"
-              step="0.01"
+              step="0.0001"
               placeholder="实时"
               aria-label="假设剩余溢价百分比"
             />
@@ -124,7 +124,7 @@
         <span class="kpi-sub" id="kpi-coverage-sub">并发只读公开接口</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">预计满费率</span>
+        <span class="kpi-label" id="kpi-capped-label">预计满费率</span>
         <strong class="kpi-value mono" id="kpi-capped">0</strong>
         <span class="kpi-sub" id="kpi-capped-sub">正满 0 · 负满 0</span>
       </div>
@@ -178,6 +178,6 @@
     </footer>
   </div>
 
-  <script type="module" src="./js/app.js?v=20261230-2"></script>
+  <script type="module" src="./js/app.js?v=20261230-3"></script>
 </body>
 </html>

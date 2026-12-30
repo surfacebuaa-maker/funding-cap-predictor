@@ -7,10 +7,14 @@ import {
   computeWeightedPremiumState,
   getWeightMode,
   parseStrictFinite,
-} from "./math.js?v=20261230-2";
+} from "./math.js?v=20261230-3";
 
 const CATALOG_TTL_MS = 10 * 60 * 1000;
 const HL_TTL_MS = 3 * 1000;
+const CLOCK_TTL_MS = 60 * 1000;
+const CLOCK_TIMEOUT_MS = 5000;
+const MAX_CLOCK_RTT_MS = 10000;
+const MAX_VALID_EPOCH_MS = 4102444800000; // 2100-01-01T00:00:00Z
 const REQUEST_TIMEOUT_MS = 12000;
 const MULTIPLIERS = ["", "1000", "10000", "100000", "1000000"];
 
@@ -34,6 +38,12 @@ const cache = {
   hl: { ts: 0, gen: 0, promise: null, data: null },
 };
 
+const clockCache = {
+  binance: { ts: 0, gen: 0, offsetMs: 0, timeSource: "local", rttMs: null },
+  aster: { ts: 0, gen: 0, offsetMs: 0, timeSource: "local", rttMs: null },
+  okx: { ts: 0, gen: 0, offsetMs: 0, timeSource: "local", rttMs: null },
+};
+
 /**
  * Explicitly invalidate cached contract metadata (e.g. on settlement rollover).
  * Increments slot.gen so any in-flight promise cannot overwrite fresh state.
@@ -46,6 +56,13 @@ export function invalidateExchangeCache(id = null) {
       cache[k].data = null;
       cache[k].promise = null;
     }
+    for (const k of Object.keys(clockCache)) {
+      clockCache[k].gen += 1;
+      clockCache[k].ts = 0;
+      clockCache[k].offsetMs = 0;
+      clockCache[k].timeSource = "local";
+      clockCache[k].rttMs = null;
+    }
     return;
   }
   const key = id === "hyperliquid" ? "hl" : id;
@@ -54,6 +71,13 @@ export function invalidateExchangeCache(id = null) {
     cache[key].ts = 0;
     cache[key].data = null;
     cache[key].promise = null;
+  }
+  if (clockCache[id]) {
+    clockCache[id].gen += 1;
+    clockCache[id].ts = 0;
+    clockCache[id].offsetMs = 0;
+    clockCache[id].timeSource = "local";
+    clockCache[id].rttMs = null;
   }
 }
 
@@ -70,22 +94,28 @@ function roundToMinuteMs(ms) {
   return Math.round(ms / 60000) * 60000;
 }
 
-function resolveClockInfo(bodyServerTimeMs, httpDateHeader, localNowMs = Date.now()) {
+function isValidEpochMs(ms) {
+  return Number.isFinite(ms) && ms > 1e12 && ms < MAX_VALID_EPOCH_MS;
+}
+
+function resolveClockInfo(bodyServerTimeMs, httpDateHeader, localNowMs = Date.now(), timeLabel = "exchange") {
   const srv = parseStrictFinite(bodyServerTimeMs);
-  if (Number.isFinite(srv) && srv > 1e12) {
+  if (isValidEpochMs(srv)) {
     return {
       exchangeNowMs: srv,
       clockOffsetMs: srv - localNowMs,
-      timeSource: "exchange",
+      timeSource: timeLabel,
+      clockRttMs: null,
     };
   }
   if (httpDateHeader) {
     const parsed = Date.parse(httpDateHeader);
-    if (Number.isFinite(parsed) && parsed > 1e12) {
+    if (isValidEpochMs(parsed)) {
       return {
         exchangeNowMs: parsed,
         clockOffsetMs: parsed - localNowMs,
         timeSource: "http-date",
+        clockRttMs: null,
       };
     }
   }
@@ -93,6 +123,70 @@ function resolveClockInfo(bodyServerTimeMs, httpDateHeader, localNowMs = Date.no
     exchangeNowMs: localNowMs,
     clockOffsetMs: 0,
     timeSource: "local",
+    clockRttMs: null,
+  };
+}
+
+function computeQuoteLagMs(quoteTsRaw, exchangeNowMs) {
+  const qts = parseStrictFinite(quoteTsRaw);
+  if (!isValidEpochMs(qts) || !isValidEpochMs(exchangeNowMs)) return { quoteUpdatedAtMs: null, quoteLagMs: null };
+  return {
+    quoteUpdatedAtMs: qts,
+    quoteLagMs: Math.max(0, Math.round(exchangeNowMs - qts)),
+  };
+}
+
+async function fetchVenueClock(venueKey, url, extractServerTimeMs, fallbackHttpDate = null, fallbackMidMs = null) {
+  const slot = clockCache[venueKey];
+  const nowCheck = Date.now();
+  if (slot && slot.ts > 0 && nowCheck - slot.ts < CLOCK_TTL_MS && slot.timeSource === "exchange-time") {
+    return {
+      exchangeNowMs: nowCheck + slot.offsetMs,
+      clockOffsetMs: slot.offsetMs,
+      timeSource: slot.timeSource,
+      clockRttMs: slot.rttMs,
+    };
+  }
+  const myGen = slot ? slot.gen : 0;
+  let timeHttpDate = null;
+  let timeReqMidMs = null;
+  let rttMs = null;
+  try {
+    const t0 = Date.now();
+    const resWrap = await fetchJsonWithMeta(url, { stage: "public-time" }, CLOCK_TIMEOUT_MS);
+    const t1 = Date.now();
+    timeHttpDate = resWrap.httpDate;
+    timeReqMidMs = resWrap.reqMidMs;
+    rttMs = Math.max(0, t1 - t0);
+    const serverTimeMs = parseStrictFinite(extractServerTimeMs(resWrap.data));
+    if (isValidEpochMs(serverTimeMs) && rttMs <= MAX_CLOCK_RTT_MS) {
+      const midMs = (t0 + t1) / 2;
+      const offsetMs = serverTimeMs - midMs;
+      if (slot && slot.gen === myGen) {
+        slot.ts = Date.now();
+        slot.offsetMs = offsetMs;
+        slot.timeSource = "exchange-time";
+        slot.rttMs = rttMs;
+      }
+      return {
+        exchangeNowMs: Date.now() + offsetMs,
+        clockOffsetMs: offsetMs,
+        timeSource: "exchange-time",
+        clockRttMs: rttMs,
+      };
+    }
+  } catch {
+    // Fall through to HTTP Date or local time without caching failure.
+  }
+  const fbMid = timeHttpDate && Number.isFinite(timeReqMidMs)
+    ? timeReqMidMs
+    : Number.isFinite(fallbackMidMs)
+      ? fallbackMidMs
+      : Date.now();
+  const fbClock = resolveClockInfo(NaN, timeHttpDate || fallbackHttpDate, fbMid);
+  return {
+    ...fbClock,
+    clockRttMs: rttMs,
   };
 }
 
@@ -101,6 +195,7 @@ async function fetchJsonWithMeta(url, options = {}, timeoutMs = REQUEST_TIMEOUT_
   const prefix = stage ? `[${stage}] ` : "";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const reqStartMs = Date.now();
   try {
     const resp = await fetch(url, {
       ...fetchOptions,
@@ -114,7 +209,15 @@ async function fetchJsonWithMeta(url, options = {}, timeoutMs = REQUEST_TIMEOUT_
     }
     const httpDate = resp.headers?.get?.("date") || resp.headers?.get?.("Date") || null;
     const data = await resp.json();
-    return { data, httpDate };
+    const reqEndMs = Date.now();
+    return {
+      data,
+      httpDate,
+      reqStartMs,
+      reqEndMs,
+      reqMidMs: (reqStartMs + reqEndMs) / 2,
+      rttMs: Math.max(0, reqEndMs - reqStartMs),
+    };
   } catch (err) {
     if (err && err.stage === stage && err.httpStatus) {
       throw err;
@@ -216,7 +319,7 @@ function pickFromMap(map, candidates) {
   return null;
 }
 
-function alignMarkAndIndex(markMap, indexMap, tStartMs, tEndMs, windowMode = "start_inclusive") {
+function alignMarkAndIndex(markMap, indexMap, tStartMs, tEndMs, windowMode = "start_inclusive", slotDurationMs = 60000) {
   const samples = [];
   const timestamps = Array.from(markMap.keys())
     .filter((ts) => {
@@ -233,11 +336,16 @@ function alignMarkAndIndex(markMap, indexMap, tStartMs, tEndMs, windowMode = "st
     const m = typeof mEntry === "object" ? mEntry.p : mEntry;
     const ix = typeof iEntry === "object" ? iEntry.p : iEntry;
     if (Number.isFinite(m) && Number.isFinite(ix) && ix > 0) {
+      const mConfirmed = typeof mEntry === "object" ? mEntry.confirmed : null;
+      const iConfirmed = typeof iEntry === "object" ? iEntry.confirmed : null;
       const confirmed =
-        typeof mEntry === "object" && typeof iEntry === "object"
-          ? mEntry.confirmed !== false && iEntry.confirmed !== false
-          : null;
-      samples.push({ ts, p: (m - ix) / ix, confirmed });
+        mConfirmed === false || iConfirmed === false
+          ? false
+          : mConfirmed === true && iConfirmed === true
+            ? true
+            : null;
+      const closeTimeMs = windowMode === "start_inclusive" ? ts + slotDurationMs : ts;
+      samples.push({ ts, closeTimeMs, p: (m - ix) / ix, confirmed });
     }
   }
   return samples;
@@ -259,7 +367,10 @@ function baseResult(meta, extra) {
     weightMode: "linear",
     timeSource: "local",
     clockOffsetMs: 0,
+    clockRttMs: null,
     exchangeNowMs: Date.now(),
+    quoteUpdatedAtMs: null,
+    quoteLagMs: null,
     isSettled: false,
     settledFundingRate: null,
     settledFundingTime: null,
@@ -372,11 +483,18 @@ async function fetchBinance(base) {
   const fMax = Number.isFinite(rawMax) ? rawMax : 0.02;
   const fMin = Number.isFinite(rawMin) ? rawMin : -0.02;
 
-  const { data: pi, httpDate } = await fetchJsonWithMeta(
-    `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`,
-    { stage: "premiumIndex" }
-  );
-  const clock = resolveClockInfo(pi?.time, httpDate);
+  const [piWrap, bnClock] = await Promise.all([
+    fetchJsonWithMeta(
+      `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`,
+      { stage: "premiumIndex" }
+    ),
+    fetchVenueClock("binance", "https://fapi.binance.com/fapi/v1/time", (d) => d?.serverTime),
+  ]);
+  const { data: pi, httpDate, reqMidMs } = piWrap;
+  const clock = bnClock.timeSource === "exchange-time" || bnClock.timeSource === "http-date"
+    ? bnClock
+    : resolveClockInfo(NaN, httpDate, reqMidMs);
+  const { quoteUpdatedAtMs, quoteLagMs } = computeQuoteLagMs(pi?.time, clock.exchangeNowMs);
   const nextFundingTime = parseStrictFinite(pi?.nextFundingTime);
   if (!Number.isFinite(nextFundingTime)) {
     throw new Error("[premiumIndex] nextFundingTime 无效");
@@ -433,7 +551,10 @@ async function fetchBinance(base) {
     notes.push("未见于 fundingInfo 或字段缺失，按本地默认 8h / ±2% 处理");
   }
   if (weightMode === "equal") {
-    notes.push("Binance 1h 官方按 5s 等权采样（M=720）；当前仅获 1m 收盘值等权近似（60 点），逼近满费率时存在分钟内采样误差");
+    notes.push("Binance 1h 官方按 5s 等权采样（M=720）；当前采用1m近似采样，实际结算可能因5s采样差异触及上下限。");
+  }
+  if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
+    notes.push(`Binance 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（未影响服务器倒计时）`);
   }
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
@@ -460,7 +581,10 @@ async function fetchBinance(base) {
     isHyperliquid: false,
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
+    clockRttMs: clock.clockRttMs ?? null,
     exchangeNowMs: clock.exchangeNowMs,
+    quoteUpdatedAtMs,
+    quoteLagMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
@@ -565,14 +689,14 @@ async function fetchBybit(base) {
   const fMax = Number.isFinite(rawMax) ? rawMax : 0.02;
   const fMin = Number.isFinite(rawMin) ? rawMin : -0.02;
 
-  const { data: tkRes, httpDate } = await fetchJsonWithMeta(
+  const { data: tkRes, httpDate, reqMidMs } = await fetchJsonWithMeta(
     `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`,
     { stage: "tickers" }
   );
   if (tkRes.retCode !== 0 || !tkRes.result?.list?.length) {
     throw new Error(`[tickers] ${tkRes.retMsg || "Bybit ticker empty"}`);
   }
-  const clock = resolveClockInfo(tkRes?.time, httpDate);
+  const clock = resolveClockInfo(tkRes?.time, httpDate, reqMidMs);
   const tk = tkRes.result.list[0];
   const displayFundingRate = parseStrictFinite(tk.fundingRate);
   const rawNextFunding = parseStrictFinite(tk.nextFundingTime);
@@ -702,11 +826,18 @@ async function fetchAster(base) {
   const fMax = Number.isFinite(rawMax) ? rawMax : 0.02;
   const fMin = Number.isFinite(rawMin) ? rawMin : -0.02;
 
-  const { data: pi, httpDate } = await fetchJsonWithMeta(
-    `https://fapi.asterdex.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`,
-    { stage: "premiumIndex" }
-  );
-  const clock = resolveClockInfo(pi?.time, httpDate);
+  const [piWrap, asClock] = await Promise.all([
+    fetchJsonWithMeta(
+      `https://fapi.asterdex.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`,
+      { stage: "premiumIndex" }
+    ),
+    fetchVenueClock("aster", "https://fapi.asterdex.com/fapi/v1/time", (d) => d?.serverTime),
+  ]);
+  const { data: pi, httpDate, reqMidMs } = piWrap;
+  const clock = asClock.timeSource === "exchange-time" || asClock.timeSource === "http-date"
+    ? asClock
+    : resolveClockInfo(NaN, httpDate, reqMidMs);
+  const { quoteUpdatedAtMs, quoteLagMs } = computeQuoteLagMs(pi?.time, clock.exchangeNowMs);
   const nextFundingTime = parseStrictFinite(pi?.nextFundingTime);
   if (!Number.isFinite(nextFundingTime)) {
     throw new Error("[premiumIndex] nextFundingTime 无效");
@@ -766,7 +897,10 @@ async function fetchAster(base) {
     notes.push("未见于 fundingInfo 或字段缺失，按本地默认 8h / ±2% 处理");
   }
   if (weightMode === "equal") {
-    notes.push("Aster 1h 官方按 5s 等权采样（M=720）；当前仅获 1m 收盘值等权近似（60 点），逼近满费率时存在分钟内采样误差");
+    notes.push("Aster 1h 官方按 5s 等权采样（M=720）；当前采用1m近似采样，实际结算可能因5s采样差异触及上下限。");
+  }
+  if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
+    notes.push(`Aster 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（未影响服务器倒计时）`);
   }
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
@@ -793,7 +927,10 @@ async function fetchAster(base) {
     isHyperliquid: false,
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
+    clockRttMs: clock.clockRttMs ?? null,
     exchangeNowMs: clock.exchangeNowMs,
+    quoteUpdatedAtMs,
+    quoteLagMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
@@ -894,13 +1031,17 @@ async function fetchOkxCandlesPaginated(endpoint, instId, tStartMs, maxPages = 3
     if (rows.length === 0) break;
     let oldest = Infinity;
     for (const row of rows) {
-      const ts = floorToMinuteMs(parseStrictFinite(row?.[0]));
-      const close = parseStrictFinite(row?.[4]);
-      const confirmed = row?.[8] === undefined ? null : String(row[8]) === "1";
-      if (Number.isFinite(ts) && Number.isFinite(close)) {
-        out.set(ts, { p: close, confirmed });
-        if (ts < oldest) oldest = ts;
-      }
+      if (!Array.isArray(row) || row.length < 5) continue;
+      const rawTs = parseStrictFinite(row[0]);
+      const close = parseStrictFinite(row[4]);
+      if (!Number.isFinite(rawTs) || !Number.isFinite(close)) continue;
+      const ts = floorToMinuteMs(rawTs);
+      // OKX mark-price-candles & index-candles return 6 cols: [ts, o, h, l, c, confirm].
+      // confirm is at row[5]: "1"=confirmed closed, "0"=unconfirmed; malformed/missing stays null for strict time-boundary check.
+      const rawConfirm = row.length >= 6 && row[5] !== null && row[5] !== undefined ? String(row[5]).trim() : "";
+      const confirmed = rawConfirm === "1" ? true : rawConfirm === "0" ? false : null;
+      out.set(ts, { p: close, confirmed });
+      if (ts < oldest) oldest = ts;
     }
     if (!Number.isFinite(oldest) || oldest <= tStartMs) break;
     if (String(oldest) === after) break;
@@ -923,6 +1064,7 @@ async function fetchOkx(base) {
   );
   const directRes = directWrap.data;
   httpDate = directWrap.httpDate;
+  let reqMidMs = directWrap.reqMidMs;
 
   if (directRes && directRes.code === "0" && Array.isArray(directRes.data) && directRes.data.length > 0) {
     fr = directRes.data[0];
@@ -943,6 +1085,7 @@ async function fetchOkx(base) {
       { stage: "funding-rate" }
     );
     httpDate = frWrap.httpDate;
+    reqMidMs = frWrap.reqMidMs;
     const frRes = frWrap.data;
     if (frRes.code !== "0" || !frRes.data?.length) {
       throw new Error(`[funding-rate] ${frRes.msg || "OKX funding-rate empty"}`);
@@ -953,7 +1096,15 @@ async function fetchOkx(base) {
     throw new Error(`[funding-rate] ${directRes?.msg || `OKX funding-rate error (code ${code})`}`);
   }
 
-  const clock = resolveClockInfo(fr?.ts, httpDate);
+  // Never treat fr.ts (quote update timestamp) as exchange clock; calibrate via /api/v5/public/time RTT midpoint.
+  const clock = await fetchVenueClock(
+    "okx",
+    "https://www.okx.com/api/v5/public/time",
+    (d) => (d?.code === "0" ? d?.data?.[0]?.ts : NaN),
+    httpDate,
+    reqMidMs
+  );
+  const { quoteUpdatedAtMs, quoteLagMs } = computeQuoteLagMs(fr?.ts, clock.exchangeNowMs);
   const indexId = instId.replace(/-SWAP$/, "");
   const fundingTime = parseStrictFinite(fr.fundingTime);
   if (!Number.isFinite(fundingTime)) {
@@ -1017,6 +1168,13 @@ async function fetchOkx(base) {
     windowMode: "start_inclusive",
   });
 
+  // Pause prediction on legacy formulaType="noRate" whose rules are not verified in this engine.
+  const isUnsupportedFormula = formulaType === "noRate";
+  if (isUnsupportedFormula) {
+    twap.dataSufficient = false;
+    twap.pauseReason = "OKX formulaType = noRate（旧版规则未在本工具中验证），已暂停预测";
+  }
+
   const liveFrPrem = parseStrictFinite(fr.premium);
   let pNow = Number.isFinite(liveFrPrem)
     ? liveFrPrem
@@ -1077,7 +1235,10 @@ async function fetchOkx(base) {
     notes.push(`数据源已降级为 Mark-Index 代理（原因：${degradedReason}），低精度估算不可确认锁定`);
   }
   if (formulaType === "noRate") {
-    notes.push("OKX formulaType = noRate（旧版公式），请结合平台实时显示核对");
+    notes.push("OKX formulaType = noRate（旧版规则未在本工具中验证），已暂停预测，请仅参考平台实时显示");
+  }
+  if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
+    notes.push(`OKX 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（倒计时仍以服务器时钟为准）`);
   }
   if (isNextPeriod) {
     notes.push("OKX method = next_period：下节点费率已固定，情景推演仅作用于后续可预测节点，不改变已锁定费率");
@@ -1118,7 +1279,10 @@ async function fetchOkx(base) {
     isHyperliquid: false,
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
+    clockRttMs: clock.clockRttMs ?? null,
     exchangeNowMs: clock.exchangeNowMs,
+    quoteUpdatedAtMs,
+    quoteLagMs,
     isSettled,
     settledFundingRate,
     settledFundingTime,
@@ -1192,11 +1356,11 @@ async function fetchGate(base) {
     return baseResult(meta, { status: "unlisted" });
   }
   const { symbol: pair, multiplier } = match;
-  const { data: ct, httpDate } = await fetchJsonWithMeta(
+  const { data: ct, httpDate, reqMidMs } = await fetchJsonWithMeta(
     `https://api.gateio.ws/api/v4/futures/usdt/contracts/${encodeURIComponent(pair)}`,
     { stage: "contract-detail" }
   );
-  const clock = resolveClockInfo(NaN, httpDate);
+  const clock = resolveClockInfo(NaN, httpDate, reqMidMs);
   const rawIvSec = parseStrictFinite(ct.funding_interval);
   const intervalHours = Number.isFinite(rawIvSec) && rawIvSec > 0 ? rawIvSec / 3600 : 8;
   const nextApplySec = parseStrictFinite(ct.funding_next_apply);
@@ -1219,8 +1383,10 @@ async function fetchGate(base) {
   let precisionLevel = "medium";
 
   const queryEndMs = Math.min(tEndMs, clock.exchangeNowMs);
+  let rawSampleCount = 0;
   try {
     samples = await fetchGatePremiumIndexPaginated(pair, tStartMs, queryEndMs);
+    rawSampleCount = samples.length;
     if (samples.length === 0 && clock.exchangeNowMs - tStartMs >= 60000) {
       throw new Error("[premium_index] 返回为空");
     }
@@ -1239,8 +1405,9 @@ async function fetchGate(base) {
       let curFrom = fromSec;
       for (let page = 0; page < 4; page++) {
         const curTo = Math.min(toSec, curFrom + 999 * 60);
+        // Gate candlesticks forbids combining limit with from/to (HTTP 400 INVALID_PARAM_VALUE).
         const batch = await fetchJson(
-          `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${encodeURIComponent(contractName)}&interval=1m&from=${curFrom}&to=${curTo}&limit=1000`,
+          `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${encodeURIComponent(contractName)}&interval=1m&from=${curFrom}&to=${curTo}`,
           { stage }
         );
         if (Array.isArray(batch)) rows.push(...batch);
@@ -1265,14 +1432,18 @@ async function fetchGate(base) {
       const c = parseStrictFinite(r?.c);
       if (Number.isFinite(ts) && Number.isFinite(c)) indexMap.set(ts, { p: c, confirmed: null });
     }
-    samples = alignMarkAndIndex(markMap, indexMap, tStartMs, tEndMs, "end_inclusive");
+    // Gate fallback mark/index candlesticks use candle START timestamps: start <= ts < end and ts + 60s <= nowMs.
+    samples = alignMarkAndIndex(markMap, indexMap, tStartMs, tEndMs, "start_inclusive", 60000);
+    rawSampleCount = samples.length;
   }
 
+  // Native premium_index uses end-inclusive alignment (start < ts <= end); fallback candlesticks use start-inclusive ([start, end)).
+  const gateWindowMode = isProxy ? "start_inclusive" : "end_inclusive";
   const twap = computeWeightedPremiumState(samples, intervalHours, {
     tStartMs,
     weightMode: "linear",
     nowMs: clock.exchangeNowMs,
-    windowMode: "end_inclusive", // Gate verified: start < ts <= end
+    windowMode: gateWindowMode,
   });
 
   // Prefer latest native premium sample (provisional or latest observed).
@@ -1335,6 +1506,8 @@ async function fetchGate(base) {
     intervalHours,
     weightMode: "linear",
     dataSource,
+    rawSampleCount,
+    windowMode: gateWindowMode,
     isDegraded,
     isProxy,
     degradedReason,
@@ -1495,7 +1668,7 @@ async function fetchBitget(base) {
     throw new Error(`[ticker] ${tkRes.msg || "Bitget ticker empty"}`);
   }
 
-  const clock = resolveClockInfo(frRes?.requestTime, frWrap.httpDate);
+  const clock = resolveClockInfo(frRes?.requestTime, frWrap.httpDate, frWrap.reqMidMs);
   const fr = frRes.data[0];
   const tk = tkRes.data[0];
   const rawIv = parseStrictFinite(fr.fundingRateInterval ?? ct.fundInterval);
@@ -1646,7 +1819,7 @@ async function fetchBitget(base) {
 // 7. Hyperliquid (Tier 3 live funding reverse-solve; equal-weight 5s SMA; filter isDelisted AFTER index pairing!)
 async function getHyperliquidSnapshot() {
   return getCached("hl", HL_TTL_MS, async () => {
-    const { data, httpDate } = await fetchJsonWithMeta("https://api.hyperliquid.xyz/info", {
+    const { data, httpDate, reqMidMs } = await fetchJsonWithMeta("https://api.hyperliquid.xyz/info", {
       stage: "metaAndAssetCtxs",
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1680,7 +1853,7 @@ async function getHyperliquidSnapshot() {
         upper.set(name.toUpperCase(), item);
       }
     }
-    const clock = resolveClockInfo(NaN, httpDate);
+    const clock = resolveClockInfo(NaN, httpDate, reqMidMs);
     return { exact, upper, delistedExact, delistedUpper, clock };
   });
 }
