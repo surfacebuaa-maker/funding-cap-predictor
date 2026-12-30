@@ -12,7 +12,7 @@ const AUTO_REFRESH_MS = 30000;
 const OKX_PROXY_HINT = "请确认代理将 www.okx.com 走非受限区节点";
 
 const state = {
-  symbol: "INIT",
+  symbol: "",
   loading: false,
   requestSeq: 0,
   autoRefresh: false,
@@ -290,7 +290,10 @@ function updateKpis() {
   }
 
   el.kpiCoverage.textContent = `${okCount} / 7`;
-  el.kpiCoverageSub.textContent = `未上架 ${unlistedCount} · 异常 ${errCount}`;
+  el.kpiCoverageSub.textContent =
+    !state.symbol && state.results.size === 0
+      ? "并发只读公开接口"
+      : `未上架 ${unlistedCount} · 异常 ${errCount}`;
 
   const totalCap = capPos + capNeg;
   el.kpiCapped.textContent = String(totalCap);
@@ -590,7 +593,7 @@ function replaceExchangeRow(id) {
 }
 
 async function retryExchange(id) {
-  if (state.retrying.has(id)) return;
+  if (!state.symbol || state.retrying.has(id)) return;
   const sym = state.symbol;
   const seq = state.requestSeq;
   state.retrying.add(id);
@@ -809,6 +812,23 @@ function buildRow(meta) {
 
 function renderTable() {
   el.matrixBody.innerHTML = "";
+  if (!state.symbol) {
+    el.matrixBody.appendChild(
+      h("tr", { className: "empty-state-row" }, [
+        h("td", { colSpan: 7 }, [
+          h("div", { className: "empty-state" }, [
+            h("p", { className: "empty-state-title", textContent: "暂未选择币种" }),
+            h("p", {
+              className: "empty-state-desc",
+              textContent: "请输入基础币名并点击「查询」，或点击上方「热门」/「最近」筹码开始查询 7 所资金费率。",
+            }),
+          ]),
+        ]),
+      ])
+    );
+    updateKpis();
+    return;
+  }
   for (const meta of EXCHANGE_ORDER) {
     for (const tr of buildRow(meta)) {
       el.matrixBody.appendChild(tr);
@@ -871,7 +891,7 @@ function syncAutoRefresh() {
   }
   if (state.autoRefresh) {
     state.autoTimer = setInterval(() => {
-      if (!state.loading && document.visibilityState === "visible") {
+      if (!state.loading && state.symbol && document.visibilityState === "visible") {
         runSearch(state.symbol, { silent: true });
       }
     }, AUTO_REFRESH_MS);
@@ -895,7 +915,12 @@ function tickCountdowns() {
 function bindEvents() {
   el.form.addEventListener("submit", (e) => {
     e.preventDefault();
-    runSearch(el.input.value);
+    const base = normalizeBaseSymbol(el.input.value);
+    if (!base) {
+      el.input.focus();
+      return;
+    }
+    runSearch(base);
   });
 
   el.input.addEventListener("input", () => {
@@ -909,6 +934,10 @@ function bindEvents() {
   });
 
   el.refreshBtn.addEventListener("click", () => {
+    if (!state.symbol) {
+      el.input.focus();
+      return;
+    }
     runSearch(state.symbol, { silent: true });
   });
 
@@ -975,11 +1004,15 @@ function init() {
   bindEvents();
   const params = new URLSearchParams(window.location.search);
   const urlSym = normalizeBaseSymbol(params.get("symbol"));
-  state.symbol = urlSym || "INIT";
+  state.symbol = urlSym;
+  el.input.value = urlSym;
+  el.clearBtn.hidden = urlSym.length === 0;
   updateScenarioUi();
   renderChips();
   renderTable();
-  runSearch(state.symbol);
+  if (urlSym) {
+    runSearch(urlSym);
+  }
   state.countdownTimer = setInterval(tickCountdowns, 1000);
 }
 

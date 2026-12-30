@@ -18,6 +18,7 @@ import verify_formulas as vf  # noqa: E402
 
 MATH_JS_URI = (REPO_ROOT / "js" / "math.js").as_uri()
 EXCHANGES_JS_URI = (REPO_ROOT / "js" / "exchanges.js").as_uri()
+APP_JS_URI = (REPO_ROOT / "js" / "app.js").as_uri()
 FIXED_NOW_MS = 1797913800000  # 2026-12-22T04:30:00Z
 T_END_8H_MS = 1797926400000   # 2026-12-22T08:00:00Z
 T_END_4H_MS = 1797926400000   # 2026-12-22T08:00:00Z
@@ -799,6 +800,345 @@ emit(await fetchExchange("aster", "BTC"));
         self.assertAlmostEqual(data["twap"]["pBarPast"], 0.002, places=12)
 
 
+def run_app_scenario(search: str, action_js: str = "") -> Dict[str, Any]:
+    driver = f"""
+{JS_SHIM_PREAMBLE}
+const INTERVALS = [];
+globalThis.setInterval = (fn, ms) => {{
+  const id = INTERVALS.length + 1;
+  INTERVALS.push({{ id, fn, ms, cleared: false }});
+  return id;
+}};
+globalThis.clearInterval = (id) => {{
+  const item = INTERVALS.find((x) => x.id === id);
+  if (item) item.cleared = true;
+}};
+
+if (typeof globalThis.URLSearchParams !== "function") {{
+  globalThis.URLSearchParams = class URLSearchParams {{
+    constructor(search = "") {{
+      this.map = new Map();
+      const raw = String(search || "").replace(/^\\?/, "");
+      for (const part of raw.split("&")) {{
+        if (!part) continue;
+        const eq = part.indexOf("=");
+        const k = decodeURIComponent((eq >= 0 ? part.slice(0, eq) : part).replace(/\\+/g, " "));
+        const v = decodeURIComponent((eq >= 0 ? part.slice(eq + 1) : "").replace(/\\+/g, " "));
+        this.map.set(k, v);
+      }}
+    }}
+    get(k) {{ return this.map.has(k) ? this.map.get(k) : null; }}
+    set(k, v) {{ this.map.set(String(k), String(v)); }}
+    toString() {{
+      const parts = [];
+      for (const [k, v] of this.map.entries()) {{
+        parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(v));
+      }}
+      return parts.join("&");
+    }}
+  }};
+}}
+
+if (typeof globalThis.URL !== "function") {{
+  globalThis.URL = class URL {{
+    constructor(href) {{
+      const str = String(href);
+      const qIdx = str.indexOf("?");
+      const hIdx = str.indexOf("#");
+      const pathEnd = qIdx >= 0 ? qIdx : (hIdx >= 0 ? hIdx : str.length);
+      this.base = str.slice(0, pathEnd);
+      this.hash = hIdx >= 0 ? str.slice(hIdx) : "";
+      const qRaw = qIdx >= 0 ? str.slice(qIdx + 1, hIdx >= 0 ? hIdx : str.length) : "";
+      this.searchParams = new URLSearchParams(qRaw);
+    }}
+    toString() {{
+      const qs = this.searchParams.toString();
+      return this.base + (qs ? "?" + qs : "") + this.hash;
+    }}
+  }};
+}}
+
+class FakeNode {{
+  constructor(tag) {{
+    this.tagName = String(tag).toUpperCase();
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.className = "";
+    this.value = "";
+    this.hidden = false;
+    this.checked = false;
+    this.disabled = false;
+    this.focused = 0;
+    this._text = "";
+    this._html = "";
+  }}
+  get textContent() {{
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join("");
+  }}
+  set textContent(v) {{
+    this._text = v === null || v === undefined ? "" : String(v);
+    this.children = [];
+  }}
+  get innerHTML() {{ return this._html; }}
+  set innerHTML(v) {{
+    this._html = String(v);
+    this.children = [];
+    this._text = "";
+  }}
+  appendChild(child) {{
+    this.children.push(child);
+    return child;
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener(type, fn) {{
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }}
+  dispatch(type, ev = {{}}) {{
+    const list = this.listeners[type] || [];
+    for (const fn of list) fn({{ preventDefault() {{}}, stopPropagation() {{}}, ...ev }});
+  }}
+  focus() {{ this.focused += 1; }}
+}}
+
+const ELEMENT_MAP = new Map();
+const getEl = (id) => {{
+  if (!ELEMENT_MAP.has(id)) ELEMENT_MAP.set(id, new FakeNode("div"));
+  return ELEMENT_MAP.get(id);
+}};
+const INPUT_EL = getEl("symbol-input");
+INPUT_EL.value = "";
+const CLEAR_BTN = getEl("clear-input-btn");
+CLEAR_BTN.hidden = true;
+const RECENT_GROUP = getEl("recent-group");
+RECENT_GROUP.hidden = true;
+const SLIDER_EL = getEl("scenario-slider");
+SLIDER_EL.value = "0";
+const META_THEME = new FakeNode("meta");
+const DOC_EL = new FakeNode("html");
+DOC_EL.dataset.theme = "dark";
+
+const STORAGE = new Map();
+globalThis.localStorage = {{
+  getItem(k) {{ return STORAGE.has(k) ? STORAGE.get(k) : null; }},
+  setItem(k, v) {{ STORAGE.set(String(k), String(v)); }},
+}};
+
+const REPLACE_CALLS = [];
+const INITIAL_SEARCH = {json.dumps(search)};
+const INITIAL_HREF = "https://surfacebuaa-maker.github.io/funding-cap-predictor/" + INITIAL_SEARCH;
+globalThis.window = {{
+  location: {{ href: INITIAL_HREF, search: INITIAL_SEARCH }},
+  history: {{
+    replaceState(_state, _title, nextUrl) {{
+      REPLACE_CALLS.push(String(nextUrl));
+      globalThis.window.location.href = String(nextUrl);
+      const qIdx = String(nextUrl).indexOf("?");
+      globalThis.window.location.search = qIdx >= 0 ? String(nextUrl).slice(qIdx) : "";
+    }},
+  }},
+  matchMedia() {{ return {{ matches: false, addEventListener() {{}} }}; }},
+}};
+
+globalThis.document = {{
+  documentElement: DOC_EL,
+  visibilityState: "visible",
+  getElementById: getEl,
+  querySelector(sel) {{
+    if (sel === 'meta[name="theme-color"]') return META_THEME;
+    return null;
+  }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return new FakeNode(tag); }},
+  createElementNS(_ns, tag) {{ return new FakeNode(tag); }},
+  createTextNode(text) {{
+    const n = new FakeNode("#text");
+    n.textContent = text;
+    return n;
+  }},
+}};
+
+const FETCH_URLS = [];
+globalThis.fetch = async (url) => {{
+  FETCH_URLS.push(String(url));
+  return {{
+    ok: false,
+    status: 500,
+    async json() {{ return {{}}; }},
+  }};
+}};
+
+function emit(obj) {{
+  const out = JSON.stringify(obj);
+  if (typeof print === "function") print(out);
+  else console.log(out);
+}}
+
+(async () => {{
+  try {{
+    await import("{APP_JS_URI}");
+    const tick = () => new Promise((r) => {{ Promise.resolve().then(() => Promise.resolve().then(r)); }});
+    await tick();
+    await tick();
+    {action_js}
+    await tick();
+    const body = getEl("matrix-body");
+    emit({{
+      fetchUrls: FETCH_URLS,
+      replaceCalls: REPLACE_CALLS,
+      storageKeys: Array.from(STORAGE.keys()),
+      inputValue: getEl("symbol-input").value,
+      inputFocused: getEl("symbol-input").focused,
+      clearHidden: getEl("clear-input-btn").hidden,
+      kpiSymbol: getEl("kpi-symbol").textContent,
+      kpiUpdated: getEl("kpi-updated").textContent,
+      kpiCoverage: getEl("kpi-coverage").textContent,
+      kpiCoverageSub: getEl("kpi-coverage-sub").textContent,
+      kpiCapped: getEl("kpi-capped").textContent,
+      kpiCappedSub: getEl("kpi-capped-sub").textContent,
+      kpiApproaching: getEl("kpi-approaching").textContent,
+      kpiSoonest: getEl("kpi-soonest").textContent,
+      scenarioStatus: getEl("scenario-status").textContent,
+      scenarioClass: getEl("scenario-status").className,
+      rowClasses: body.children.map((r) => r.className),
+      bodyText: body.children.map((r) => r.textContent).join("\\n"),
+      activeHotChips: getEl("hot-chips").children
+        .filter((c) => c.className.includes("active"))
+        .map((c) => c.textContent),
+      intervalMsList: INTERVALS.filter((i) => !i.cleared).map((i) => i.ms),
+      extra: globalThis.__extra || null,
+    }});
+  }} catch (err) {{
+    const msg = err && err.stack ? err.stack : String(err);
+    emit({{ __error: msg }});
+  }}
+}})();
+"""
+    _, data = vf.run_js_module(driver, timeout=20)
+    if isinstance(data, dict) and "__error" in data:
+        raise AssertionError(f"JS app harness error: {data['__error']}")
+    return data
+
+
+class TestAppInitialStateAndEmptyGuards(unittest.TestCase):
+    def test_empty_and_blank_url_starts_unselected_without_requests(self) -> None:
+        for search in ("", "?symbol=", "?symbol=%20%20", "?foo=bar"):
+            with self.subTest(search=search):
+                data = run_app_scenario(search)
+                self.assertEqual(data["fetchUrls"], [])
+                self.assertEqual(data["replaceCalls"], [])
+                self.assertEqual(data["storageKeys"], [])
+                self.assertEqual(data["inputValue"], "")
+                self.assertTrue(data["clearHidden"])
+                self.assertEqual(data["activeHotChips"], [])
+                self.assertEqual(data["kpiSymbol"], "—")
+                self.assertEqual(data["kpiUpdated"], "等待查询")
+                self.assertEqual(data["kpiCoverage"], "0 / 7")
+                self.assertEqual(data["kpiCoverageSub"], "并发只读公开接口")
+                self.assertEqual(data["kpiCapped"], "0")
+                self.assertEqual(data["kpiCappedSub"], "正满 0 · 负满 0")
+                self.assertEqual(data["kpiApproaching"], "0")
+                self.assertEqual(data["kpiSoonest"], "最近结算 —")
+                self.assertEqual(data["rowClasses"], ["empty-state-row"])
+                self.assertNotIn("error-row", " ".join(data["rowClasses"]))
+                self.assertIn("暂未选择币种", data["bodyText"])
+
+    def test_empty_state_interaction_guards(self) -> None:
+        actions = """
+// Refresh button click with empty symbol should focus input without fetching.
+getEl("refresh-btn").dispatch("click");
+// Empty and whitespace form submits should focus input without fetching.
+getEl("symbol-input").value = "";
+getEl("search-form").dispatch("submit");
+getEl("symbol-input").value = "   ";
+getEl("search-form").dispatch("submit");
+getEl("symbol-input").value = "";
+// Auto-refresh 30s tick with empty symbol should do nothing.
+const autoEl = getEl("auto-refresh-toggle");
+autoEl.checked = true;
+autoEl.dispatch("change");
+let autoTicked = 0;
+for (const iv of INTERVALS) {
+  if (!iv.cleared && iv.ms === 30000) {
+    autoTicked += 1;
+    iv.fn();
+  }
+}
+// Scenario slider -> input -> reset should safely update pill and keep empty row.
+const slider = getEl("scenario-slider");
+slider.value = "2.5";
+slider.dispatch("input");
+const afterSlider = getEl("scenario-status").textContent;
+const sInput = getEl("scenario-input");
+sInput.value = "-1.25";
+sInput.dispatch("input");
+const afterInput = getEl("scenario-status").textContent;
+getEl("scenario-reset").dispatch("click");
+globalThis.__extra = { autoTicked, afterSlider, afterInput };
+"""
+        data = run_app_scenario("", actions)
+        self.assertEqual(data["fetchUrls"], [])
+        self.assertEqual(data["replaceCalls"], [])
+        self.assertEqual(data["inputFocused"], 3)
+        self.assertIn(30000, data["intervalMsList"])
+        self.assertEqual(data["extra"]["autoTicked"], 1)
+        self.assertEqual(data["rowClasses"], ["empty-state-row"])
+        self.assertEqual(data["extra"]["afterSlider"], "情景推演：假设剩余溢价 +2.50%")
+        self.assertEqual(data["extra"]["afterInput"], "情景推演：假设剩余溢价 -1.25%")
+        self.assertEqual(data["scenarioStatus"], "实时模式（各所取当前 P_now）")
+        self.assertEqual(data["kpiSymbol"], "—")
+
+    def test_scenario_controls_update_status_text_when_empty(self) -> None:
+        actions = """
+const slider = getEl("scenario-slider");
+slider.value = "2.5";
+slider.dispatch("input");
+"""
+        data = run_app_scenario("", actions)
+        self.assertEqual(data["fetchUrls"], [])
+        self.assertEqual(data["rowClasses"], ["empty-state-row"])
+        self.assertEqual(data["scenarioStatus"], "情景推演：假设剩余溢价 +2.50%")
+        self.assertEqual(data["scenarioClass"], "scenario-pill simulated")
+
+    def test_valid_url_symbol_still_auto_queries_and_blank_submit_keeps_state(self) -> None:
+        actions = """
+const initialInputValue = getEl("symbol-input").value;
+const countBeforeBlank = FETCH_URLS.length;
+getEl("symbol-input").value = "   ";
+getEl("search-form").dispatch("submit");
+await tick();
+globalThis.__extra = {
+  initialInputValue,
+  blankDelta: FETCH_URLS.length - countBeforeBlank,
+};
+"""
+        data = run_app_scenario("?symbol=BTC", actions)
+        self.assertGreater(len(data["fetchUrls"]), 0)
+        self.assertEqual(data["extra"]["initialInputValue"], "BTC")
+        self.assertEqual(data["extra"]["blankDelta"], 0)
+        self.assertFalse(data["clearHidden"])
+        self.assertEqual(data["activeHotChips"], ["BTC"])
+        self.assertTrue(any("?symbol=BTC" in u for u in data["replaceCalls"]))
+        self.assertEqual(data["inputFocused"], 1)
+        self.assertNotIn("empty-state-row", data["rowClasses"])
+
+    def test_hot_chip_click_triggers_query_from_empty_state(self) -> None:
+        actions = """
+const ethChip = getEl("hot-chips").children.find((c) => c.textContent === "ETH");
+if (!ethChip) throw new Error("Missing ETH hot chip");
+ethChip.dispatch("click");
+"""
+        data = run_app_scenario("", actions)
+        self.assertGreater(len(data["fetchUrls"]), 0)
+        self.assertEqual(data["inputValue"], "ETH")
+        self.assertFalse(data["clearHidden"])
+        self.assertEqual(data["activeHotChips"], ["ETH"])
+        self.assertTrue(any("?symbol=ETH" in u for u in data["replaceCalls"]))
+
+
 class TestStaticZeroBuildGuard(unittest.TestCase):
     def test_static_pages_layout_preserved(self) -> None:
         for rel in ("index.html", "styles.css", "js/math.js", "js/exchanges.js", "js/svg.js", "js/app.js"):
@@ -806,8 +1146,11 @@ class TestStaticZeroBuildGuard(unittest.TestCase):
         self.assertFalse((REPO_ROOT / "package.json").exists(), "Zero-build static repo must not add package.json")
         html = (REPO_ROOT / "index.html").read_text(encoding="utf-8")
         self.assertIn('type="module"', html)
-        self.assertIn("./js/app.js", html)
-        self.assertIn("./styles.css", html)
+        self.assertIn("./js/app.js?v=20261230-1", html)
+        self.assertIn("./styles.css?v=20261230-1", html)
+        app_js = (REPO_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn('symbol: "INIT"', app_js)
+        self.assertNotIn('|| "INIT"', app_js)
 
 
 if __name__ == "__main__":
