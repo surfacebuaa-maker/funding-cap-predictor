@@ -23,6 +23,8 @@ export const DEFAULT_MAX_FILL_RATIO = 0.1;
 export const DEFAULT_MIN_COVERAGE_RATIO = 0.8;
 export const DEFAULT_MAX_TRAILING_MISSING = 2;
 export const DEFAULT_CLOSE_GRACE_MS = 5000;
+export const PERIOD_ALIGN_TOLERANCE_MS = 60000;
+export const DEFAULT_SETTLEMENT_GRACE_MS = 60000;
 
 export const STATUS_LABELS = {
   normal: "正常",
@@ -35,6 +37,8 @@ export const STATUS_LABELS = {
   cap_pos_zero_rem: "剩余溢价归零仍正满",
   cap_neg_zero_rem: "剩余溢价归零仍负满",
   awaiting_settlement: "采样完成，等待结算",
+  awaiting_period_data: "等待新周期行情",
+  period_syncing: "周期参数同步中",
   settled: "已结算",
   insufficient: "数据不足",
   expired: "已过期",
@@ -179,6 +183,279 @@ export function roundBoundPct(value, side = "low", digits = 5) {
 }
 
 /**
+ * Format an already-scaled percentage number without re-multiplying or emitting "-0".
+ */
+export function formatExactPctNumber(pctNum, digits = 4, signed = true) {
+  if (!isStrictFinite(pctNum)) return "—";
+  const d = Math.max(0, Math.round(digits));
+  const normalized = Object.is(pctNum, -0) || pctNum === 0 ? 0 : pctNum;
+  const sign = signed && normalized > 0 ? "+" : "";
+  return `${sign}${normalized.toFixed(d)}%`;
+}
+
+/**
+ * Format a one-sided conservative rate bound outward so the displayed inequality always holds:
+ * - ">=": round toward -Infinity (displayed <= real)
+ * - "<=": round toward +Infinity (displayed >= real)
+ */
+export function formatOneSidedBoundPct(value, boundOp = null, digits = 5) {
+  if (!isStrictFinite(value)) return "—";
+  const d = Math.max(0, Math.round(digits));
+  if (boundOp === ">=") {
+    const pct = roundBoundPct(value, "low", d);
+    return `>= ${formatExactPctNumber(pct, d, true)}`;
+  }
+  if (boundOp === "<=") {
+    const pct = roundBoundPct(value, "high", d);
+    return `<= ${formatExactPctNumber(pct, d, true)}`;
+  }
+  const pct = value * 100;
+  const rounded = Number(pct.toFixed(d));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : pct;
+  return formatExactPctNumber(normalized, d, true);
+}
+
+/**
+ * Unified exact funding-limit detector using only IEEE-754 machine-epsilon tolerance.
+ * Never applies a fixed business tolerance like 1e-9.
+ * Returns "pos", "neg", or null.
+ */
+export function getFundingLimitStatus(fPred, fMin, fMax) {
+  if (!isStrictFinite(fPred) || !isStrictFinite(fMin) || !isStrictFinite(fMax) || fMin > fMax) {
+    return null;
+  }
+  const posTol = 8 * Number.EPSILON * Math.max(Math.abs(fMax), 0);
+  const negTol = 8 * Number.EPSILON * Math.max(Math.abs(fMin), 0);
+  if (fPred >= fMax - posTol) return "pos";
+  if (fPred <= fMin + negTol) return "neg";
+  return null;
+}
+
+/**
+ * Validate settlement-period window and parameter consistency across rollovers and multi-period sleep.
+ */
+export function validatePeriodConsistency({
+  tStartMs,
+  tEndMs,
+  intervalHours,
+  exchangeNowMs,
+  previousFundingTime = null,
+  latestSettledTimeMs = null,
+  intervalSource = null,
+  fMin = null,
+  fMax = null,
+  interest8h = null,
+  requireReliableIntervalSource = false,
+  requireActiveWindow = false,
+  alignmentToleranceMs = PERIOD_ALIGN_TOLERANCE_MS,
+  settlementGraceMs = DEFAULT_SETTLEMENT_GRACE_MS,
+} = {}) {
+  const hasPrev = isStrictFinite(previousFundingTime);
+  const periodTimeConfirmed =
+    isStrictFinite(tEndMs) && (!hasPrev || tEndMs > previousFundingTime);
+
+  if (!isStrictFinite(tStartMs) || !isStrictFinite(tEndMs) || !isStrictFinite(intervalHours) || intervalHours <= 0) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "invalid_period_params",
+      reason: "周期起止时间或周期长度无效",
+    };
+  }
+  if (!isStrictFinite(exchangeNowMs)) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "invalid_clock",
+      reason: "交易所参考时间无效",
+    };
+  }
+  if (fMin !== null && (!isStrictFinite(fMin) || (fMax !== null && (!isStrictFinite(fMax) || fMin > fMax)))) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "invalid_limits",
+      reason: "费率上下限参数无效",
+    };
+  }
+  if (fMax !== null && !isStrictFinite(fMax)) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "invalid_limits",
+      reason: "费率上限参数无效",
+    };
+  }
+  if (interest8h !== null && !isStrictFinite(interest8h)) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "invalid_interest",
+      reason: "基准利率参数无效",
+    };
+  }
+
+  const tol = isStrictFinite(alignmentToleranceMs) && alignmentToleranceMs >= 0
+    ? alignmentToleranceMs
+    : PERIOD_ALIGN_TOLERANCE_MS;
+  const grace = isStrictFinite(settlementGraceMs) && settlementGraceMs >= 0
+    ? settlementGraceMs
+    : DEFAULT_SETTLEMENT_GRACE_MS;
+
+  const spanMs = tEndMs - tStartMs;
+  const expectedSpanMs = intervalHours * 3600000;
+  if (spanMs <= 0 || Math.abs(spanMs - expectedSpanMs) > tol) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "period_span_mismatch",
+      reason: `周期窗口 (${(spanMs / 3600000).toFixed(2)}h) 与周期参数 (${intervalHours}h) 不一致`,
+    };
+  }
+
+  const src = String(intervalSource || "").trim();
+  const sourceUnreliable =
+    !src ||
+    src.startsWith("fallback_") ||
+    src === "missing" ||
+    src === "unknown";
+  if (requireReliableIntervalSource && sourceUnreliable) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "unreliable_interval_source",
+      reason: `结算周期参数缺失或回落默认值 (${src || "unknown"})，等待可靠参数同步`,
+    };
+  }
+
+  if (exchangeNowMs < tStartMs - tol) {
+    return {
+      valid: false,
+      periodTimeConfirmed,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "window_in_future",
+      reason: "新周期起点晚于当前交易所时间，周期参数可能尚未同步",
+    };
+  }
+  if (requireActiveWindow && exchangeNowMs >= tEndMs) {
+    return {
+      valid: false,
+      periodTimeConfirmed: false,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "window_already_ended",
+      reason: "返回的新周期已经结束，正在重新定位当前活跃周期",
+    };
+  }
+
+  if (!hasPrev) {
+    return {
+      valid: true,
+      periodTimeConfirmed: true,
+      periodParamsConfirmed: true,
+      multiPeriodRecovered: false,
+      code: "ok",
+      reason: null,
+    };
+  }
+
+  if (tEndMs <= previousFundingTime) {
+    return {
+      valid: false,
+      periodTimeConfirmed: false,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "time_not_advanced",
+      reason: "新结算时间尚未推进",
+    };
+  }
+
+  const startDelta = tStartMs - previousFundingTime;
+  const hasLatestSettled = isStrictFinite(latestSettledTimeMs);
+
+  if (startDelta < -tol) {
+    return {
+      valid: false,
+      periodTimeConfirmed: true,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "period_overlap_conflict",
+      reason: `新周期起点早于上期结算时刻 ${Math.round(Math.abs(startDelta) / 60000)} 分钟，疑似周期参数滞后`,
+    };
+  }
+
+  if (Math.abs(startDelta) <= tol) {
+    if (
+      hasLatestSettled &&
+      latestSettledTimeMs > previousFundingTime + tol &&
+      Math.abs(tStartMs - latestSettledTimeMs) > tol
+    ) {
+      return {
+        valid: false,
+        periodTimeConfirmed: true,
+        periodParamsConfirmed: false,
+        multiPeriodRecovered: false,
+        code: "latest_settlement_mismatch",
+        reason: "最新结算记录晚于当前推导起点，疑似跨周期后周期参数滞后",
+      };
+    }
+    return {
+      valid: true,
+      periodTimeConfirmed: true,
+      periodParamsConfirmed: true,
+      multiPeriodRecovered: false,
+      code: "ok",
+      reason: null,
+    };
+  }
+
+  // Non-adjacent jump (e.g. browser sleep, background suspension, or outage across multiple periods).
+  if (hasLatestSettled) {
+    const settledNewerThanStart = latestSettledTimeMs > tStartMs + tol;
+    const settledBetweenAndMismatch =
+      latestSettledTimeMs > previousFundingTime + tol &&
+      Math.abs(tStartMs - latestSettledTimeMs) > tol;
+    const staleSettledAfterGrace =
+      exchangeNowMs - tStartMs > grace &&
+      Math.abs(tStartMs - latestSettledTimeMs) > tol;
+    if (settledNewerThanStart || settledBetweenAndMismatch || staleSettledAfterGrace) {
+      return {
+        valid: false,
+        periodTimeConfirmed: true,
+        periodParamsConfirmed: false,
+        multiPeriodRecovered: false,
+        code: "latest_settlement_mismatch",
+        reason: "跨周期恢复时推导起点与最新结算记录不一致，等待参数同步",
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    periodTimeConfirmed: true,
+    periodParamsConfirmed: true,
+    multiPeriodRecovered: true,
+    code: "ok_multi_period",
+    reason: null,
+  };
+}
+
+/**
  * Compute critical period-average premiums for positive cap and negative floor.
  * Regular case (F_max > I_8h*(N/8) > F_min):
  *   P_bar_upper* = F_max * (8 / N) + d
@@ -258,7 +535,7 @@ export function solveRequiredRemainingPremium(wTot, sPast, wRem, pBarTarget) {
   return (wTot * pBarTarget - sPast) / wRem;
 }
 
-function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastCount, slotDurationMs }) {
+function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastCount, slotDurationMs, sampleTimeKind = "bar_open" }) {
   const missingPastCount = Math.max(0, Math.min(M, expectedPastCount));
   let wMissing = 0;
   for (let i = 1; i <= missingPastCount; i++) {
@@ -302,6 +579,9 @@ function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastC
     coverageRatio: missingPastCount === 0 ? 1 : 0,
     latestSampleTs: null,
     latestClosedTs: null,
+    latestClosedOpenTs: null,
+    latestClosedAtMs: null,
+    sampleTimeKind,
     provisionalPremium: null,
     provisionalTs: null,
     isSamplingComplete: false,
@@ -332,6 +612,7 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     nowMs = null,
     slotDurationMs = 60000,
     windowMode = "start_inclusive", // "start_inclusive" ([start, end)) | "end_inclusive" ((start, end])
+    sampleTimeKind = null, // "bar_open" | "bar_close" | "sample_ts"
     allowInteriorFill = true,
     maxInteriorGap = DEFAULT_MAX_INTERIOR_GAP,
     maxFillRatio = DEFAULT_MAX_FILL_RATIO,
@@ -340,6 +621,13 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     closeGraceMs = DEFAULT_CLOSE_GRACE_MS,
     provisionalSamples = null,
   } = options || {};
+
+  const resolvedTimeKind =
+    sampleTimeKind === "bar_open" || sampleTimeKind === "bar_close" || sampleTimeKind === "sample_ts"
+      ? sampleTimeKind
+      : windowMode === "end_inclusive"
+        ? "bar_close"
+        : "bar_open";
 
   if (!isStrictFinite(intervalHours) || intervalHours <= 0 || !isStrictFinite(slotDurationMs) || slotDurationMs <= 0) {
     return {
@@ -367,6 +655,9 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       coverageRatio: 0,
       latestSampleTs: null,
       latestClosedTs: null,
+      latestClosedOpenTs: null,
+      latestClosedAtMs: null,
+      sampleTimeKind: resolvedTimeKind,
       provisionalPremium: null,
       provisionalTs: null,
       isSamplingComplete: false,
@@ -455,6 +746,7 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       tEndMs: endTs,
       expectedPastCount: exp,
       slotDurationMs,
+      sampleTimeKind: resolvedTimeKind,
     });
     st.provisionalCount = provisionalCount;
     st.provisionalPremium = provisionalPremium;
@@ -503,14 +795,21 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       continue;
     }
 
+    const obsCloseTimeMs =
+      resolvedTimeKind === "sample_ts" || resolvedTimeKind === "bar_close"
+        ? s.ts
+        : s.closeTimeMs !== null
+          ? s.closeTimeMs
+          : slotCloseTs;
+
     const prev = bySlot.get(idx);
     if (prev) {
       duplicateCount += 1;
       if (s.ts >= prev.rawTs) {
-        bySlot.set(idx, { ts: slotOpenTs, rawTs: s.ts, p: s.p, filled: false });
+        bySlot.set(idx, { ts: slotOpenTs, rawTs: s.ts, closeTimeMs: obsCloseTimeMs, p: s.p, filled: false });
       }
     } else {
-      bySlot.set(idx, { ts: slotOpenTs, rawTs: s.ts, p: s.p, filled: false });
+      bySlot.set(idx, { ts: slotOpenTs, rawTs: s.ts, closeTimeMs: obsCloseTimeMs, p: s.p, filled: false });
     }
   }
 
@@ -533,6 +832,7 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       tEndMs: endTs,
       expectedPastCount: exp,
       slotDurationMs,
+      sampleTimeKind: resolvedTimeKind,
     });
     st.duplicateCount = duplicateCount;
     st.provisionalCount = provisionalCount;
@@ -593,6 +893,8 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
   let missingCount = 0;
   let lastKnownP = null;
   let latestClosedTs = null;
+  let latestClosedOpenTs = null;
+  let latestClosedAtMs = null;
   const series = [];
   const slots = [];
 
@@ -604,6 +906,8 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     if (obs) {
       lastKnownP = obs.p;
       latestClosedTs = obs.rawTs;
+      latestClosedOpenTs = resolvedTimeKind === "bar_open" ? obs.ts : null;
+      latestClosedAtMs = isStrictFinite(obs.closeTimeMs) ? obs.closeTimeMs : null;
       wPast += w;
       sPast += w * obs.p;
       const point = { i, ts: obs.ts, rawTs: obs.rawTs, p: obs.p, filled: false, status: "observed" };
@@ -701,6 +1005,9 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     coverageRatio,
     latestSampleTs,
     latestClosedTs,
+    latestClosedOpenTs,
+    latestClosedAtMs,
+    sampleTimeKind: resolvedTimeKind,
     provisionalPremium,
     provisionalTs,
     isSamplingComplete,
@@ -943,6 +1250,8 @@ export function evaluateMarketPrediction(input) {
     isSettled = false,
     settledFundingRate = null,
     isExpired = false,
+    periodSyncing = false,
+    awaitingPeriodData = false,
     isProxy = false,
     isHyperliquid = false,
     hlCapped = false,
@@ -976,8 +1285,9 @@ export function evaluateMarketPrediction(input) {
     : { pBarUpper: null, pBarLower: null, upperDegenerate: true, lowerDegenerate: true };
 
   // Handle confirmed settled record directly (never alter settled rate with scenario slider).
-  if (isSettled && isStrictFinite(parseStrictFinite(settledFundingRate))) {
+  if (isSettled && !periodSyncing && isStrictFinite(parseStrictFinite(settledFundingRate))) {
     const actual = parseStrictFinite(settledFundingRate);
+    const settledLimitSide = validParams ? getFundingLimitStatus(actual, fMin, fMax) : null;
     return {
       weightMode,
       M,
@@ -998,6 +1308,7 @@ export function evaluateMarketPrediction(input) {
       isExpired: false,
       canConfirmLock: !isProxy && !dataDegraded,
       dataSufficient: true,
+      limitHitSide: settledLimitSide,
       pBarPred: null,
       fPred: actual,
       fPredRange: null,
@@ -1033,6 +1344,61 @@ export function evaluateMarketPrediction(input) {
     };
   }
 
+  // Period parameter mismatch / syncing: pause prediction completely and hide thresholds.
+  if (periodSyncing) {
+    return {
+      weightMode,
+      M,
+      k,
+      wTot: effectiveWTot,
+      wPast: effectiveWPast,
+      wMissing: effectiveWMissing,
+      wRem: effectiveWRem,
+      wRemPct,
+      sPast: null,
+      pBarPast: null,
+      pNow: NaN,
+      usedRemaining: null,
+      isSimulated,
+      isLocked: false,
+      isSamplingComplete: false,
+      isSettled: false,
+      isExpired: false,
+      periodSyncing: true,
+      canConfirmLock: false,
+      dataSufficient: false,
+      dataDegraded: true,
+      limitHitSide: null,
+      pBarPred: null,
+      fPred: null,
+      fPredRange: null,
+      fPredBoundOp: null,
+      pBarUpper: null,
+      pBarLower: null,
+      upperDegenerate: true,
+      lowerDegenerate: true,
+      pCap: null,
+      pFloor: null,
+      pCapRange: null,
+      pFloorRange: null,
+      pCapBoundOp: null,
+      pFloorBoundOp: null,
+      deltaToCap: null,
+      deltaToFloor: null,
+      deltaToCapFromAssumed: null,
+      deltaToFloorFromAssumed: null,
+      statusCode: "period_syncing",
+      statusLabel: STATUS_LABELS.period_syncing,
+      pCapLockHint: false,
+      pFloorLockHint: false,
+      capHintText: null,
+      floorHintText: null,
+      lockLikelyText: null,
+      pauseReason: pauseReason || "新周期参数与结算窗口尚未同步一致，已暂停预测",
+      utilizationPct: 0,
+    };
+  }
+
   // Invalid parameters, missing history, or empty period without valid data.
   const missingInputsForPred =
     !validParams ||
@@ -1063,6 +1429,7 @@ export function evaluateMarketPrediction(input) {
       isExpired: true,
       canConfirmLock: false,
       dataSufficient: false,
+      limitHitSide: null,
       pBarPred: null,
       fPred: null,
       fPredRange: null,
@@ -1093,7 +1460,61 @@ export function evaluateMarketPrediction(input) {
     };
   }
 
-  if (missingInputsForPred) {
+  if (missingInputsForPred || awaitingPeriodData) {
+    // Wait-for-new-period-data state never treats [] as 0 and hides thresholds while awaiting valid samples.
+    if (awaitingPeriodData) {
+      return {
+        weightMode,
+        M,
+        k,
+        wTot: effectiveWTot,
+        wPast: effectiveWPast,
+        wMissing: effectiveWMissing,
+        wRem: effectiveWRem,
+        wRemPct,
+        sPast: null,
+        pBarPast: null,
+        pNow: NaN,
+        usedRemaining: null,
+        isSimulated,
+        isLocked: false,
+        isSamplingComplete: false,
+        isSettled: false,
+        isExpired: false,
+        awaitingPeriodData: true,
+        canConfirmLock: false,
+        dataSufficient: false,
+        dataDegraded: true,
+        limitHitSide: null,
+        pBarPred: null,
+        fPred: null,
+        fPredRange: null,
+        fPredBoundOp: null,
+        pBarUpper,
+        pBarLower,
+        upperDegenerate,
+        lowerDegenerate,
+        pCap: null,
+        pFloor: null,
+        pCapRange: null,
+        pFloorRange: null,
+        pCapBoundOp: null,
+        pFloorBoundOp: null,
+        deltaToCap: null,
+        deltaToFloor: null,
+        deltaToCapFromAssumed: null,
+        deltaToFloorFromAssumed: null,
+        statusCode: "awaiting_period_data",
+        statusLabel: STATUS_LABELS.awaiting_period_data,
+        pCapLockHint: false,
+        pFloorLockHint: false,
+        capHintText: null,
+        floorHintText: null,
+        lockLikelyText: null,
+        pauseReason: pauseReason || "新周期已确认，正在等待可用溢价行情",
+        utilizationPct: 0,
+      };
+    }
     // Still expose pCap/pFloor ONLY if sPast, validParams, dataSufficient, and wRem > 0 are valid
     // (e.g. live pNow is temporarily null while historical candles are complete).
     const canExposeThresholds =
@@ -1129,6 +1550,7 @@ export function evaluateMarketPrediction(input) {
       isExpired: false,
       canConfirmLock: false,
       dataSufficient: false,
+      limitHitSide: null,
       pBarPred: null,
       fPred: null,
       fPredRange: null,
@@ -1233,12 +1655,16 @@ export function evaluateMarketPrediction(input) {
     }
   }
 
-  const eps = 1e-9;
   const samplingDone =
     Boolean(isSamplingComplete) &&
     effectiveWRem <= 0 &&
     !hasSmallMissing;
   const canConfirmLock = samplingDone && !isProxy && !dataDegraded && !isHyperliquid;
+  const limitHitSide = fPred !== null ? getFundingLimitStatus(fPred, fMin, fMax) : null;
+  const zeroRemLimitSide =
+    !hlDeadzone && !hlCapped && fIfRemZero !== null
+      ? getFundingLimitStatus(fIfRemZero, fMin, fMax)
+      : null;
 
   let statusCode = "normal";
   let statusLabel = STATUS_LABELS.normal;
@@ -1247,10 +1673,10 @@ export function evaluateMarketPrediction(input) {
     statusCode = "awaiting_settlement";
     statusLabel = STATUS_LABELS.awaiting_settlement;
   } else if (fPred !== null) {
-    const zeroStillPosCap = !hlDeadzone && !hlCapped && fIfRemZero !== null && fIfRemZero >= fMax - eps;
-    const zeroStillNegCap = !hlDeadzone && !hlCapped && fIfRemZero !== null && fIfRemZero <= fMin + eps;
+    const zeroStillPosCap = zeroRemLimitSide === "pos";
+    const zeroStillNegCap = zeroRemLimitSide === "neg";
 
-    if (fPred >= fMax - eps) {
+    if (limitHitSide === "pos") {
       if (zeroStillPosCap && effectiveWRem > 0 && !isProxy && !hasSmallMissing && !hlCapped && !hlDeadzone) {
         statusCode = "cap_pos_zero_rem";
         statusLabel = STATUS_LABELS.cap_pos_zero_rem;
@@ -1258,7 +1684,7 @@ export function evaluateMarketPrediction(input) {
         statusCode = "cap_pos";
         statusLabel = isSimulated ? STATUS_LABELS.cap_pos_pred_sim : STATUS_LABELS.cap_pos_pred;
       }
-    } else if (fPred <= fMin + eps) {
+    } else if (limitHitSide === "neg") {
       if (zeroStillNegCap && effectiveWRem > 0 && !isProxy && !hasSmallMissing && !hlCapped && !hlDeadzone) {
         statusCode = "cap_neg_zero_rem";
         statusLabel = STATUS_LABELS.cap_neg_zero_rem;
@@ -1331,6 +1757,7 @@ export function evaluateMarketPrediction(input) {
     canConfirmLock,
     dataSufficient: true,
     dataDegraded: Boolean(dataDegraded || hasSmallMissing || isProxy),
+    limitHitSide,
     pBarPred,
     fPred,
     fPredRange,

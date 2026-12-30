@@ -7,7 +7,7 @@ import {
   computeWeightedPremiumState,
   getWeightMode,
   parseStrictFinite,
-} from "./math.js?v=20261230-3";
+} from "./math.js?v=20261230-4";
 
 const CATALOG_TTL_MS = 10 * 60 * 1000;
 const HL_TTL_MS = 3 * 1000;
@@ -130,6 +130,8 @@ function resolveClockInfo(bodyServerTimeMs, httpDateHeader, localNowMs = Date.no
 function computeQuoteLagMs(quoteTsRaw, exchangeNowMs) {
   const qts = parseStrictFinite(quoteTsRaw);
   if (!isValidEpochMs(qts) || !isValidEpochMs(exchangeNowMs)) return { quoteUpdatedAtMs: null, quoteLagMs: null };
+  // Align strictly with resolvePremiumFreshness: reject future quote timestamps instead of clamping to 0ms.
+  if (qts > exchangeNowMs) return { quoteUpdatedAtMs: qts, quoteLagMs: null };
   return {
     quoteUpdatedAtMs: qts,
     quoteLagMs: Math.max(0, Math.round(exchangeNowMs - qts)),
@@ -371,6 +373,14 @@ function baseResult(meta, extra) {
     exchangeNowMs: Date.now(),
     quoteUpdatedAtMs: null,
     quoteLagMs: null,
+    premiumUpdatedAtMs: null,
+    premiumLagMs: null,
+    latestClosedAtMs: null,
+    premiumBarStartTs: null,
+    pNowSource: "unavailable",
+    isPremiumStale: false,
+    awaitingPeriodData: false,
+    latestSettledTimeMs: null,
     isSettled: false,
     settledFundingRate: null,
     settledFundingTime: null,
@@ -399,6 +409,155 @@ function pickLatestNumeric(samples) {
     }
   }
   return Number.isFinite(latestP) ? latestP : NaN;
+}
+
+function resolvePremiumFreshness({
+  twap,
+  pNow,
+  usedSource,
+  liveQuoteTsMs = null,
+  exchangeNowMs,
+  isProxyFallback = false,
+}) {
+  const latestClosedAtMs =
+    isValidEpochMs(twap?.latestClosedAtMs) ? twap.latestClosedAtMs : null;
+  if (!Number.isFinite(pNow)) {
+    return {
+      pNowSource: "unavailable",
+      premiumUpdatedAtMs: null,
+      premiumLagMs: null,
+      latestClosedAtMs,
+      premiumBarStartTs: null,
+      isPremiumStale: false,
+    };
+  }
+  if (isProxyFallback) {
+    return {
+      pNowSource: "mark_index_proxy",
+      premiumUpdatedAtMs: null,
+      premiumLagMs: null,
+      latestClosedAtMs,
+      premiumBarStartTs: null,
+      isPremiumStale: false,
+    };
+  }
+  if (usedSource === "okx_fr_premium") {
+    const validTs =
+      isValidEpochMs(liveQuoteTsMs) &&
+      isValidEpochMs(exchangeNowMs) &&
+      liveQuoteTsMs <= exchangeNowMs;
+    const premiumUpdatedAtMs = validTs ? liveQuoteTsMs : null;
+    const premiumLagMs = validTs ? Math.max(0, Math.round(exchangeNowMs - liveQuoteTsMs)) : null;
+    return {
+      pNowSource: "live_provisional",
+      premiumUpdatedAtMs,
+      premiumLagMs,
+      latestClosedAtMs,
+      premiumBarStartTs: null,
+      isPremiumStale: Number.isFinite(premiumLagMs) && premiumLagMs >= 65000,
+    };
+  }
+  if (usedSource === "hl_ctx_premium") {
+    return {
+      pNowSource: "live_provisional",
+      premiumUpdatedAtMs: null,
+      premiumLagMs: null,
+      latestClosedAtMs: null,
+      premiumBarStartTs: null,
+      isPremiumStale: false,
+    };
+  }
+  if (usedSource === "twap_provisional") {
+    const provTs = isValidEpochMs(twap?.provisionalTs) ? twap.provisionalTs : null;
+    if (
+      twap?.sampleTimeKind === "sample_ts" &&
+      provTs !== null &&
+      isValidEpochMs(exchangeNowMs) &&
+      provTs <= exchangeNowMs
+    ) {
+      return {
+        pNowSource: "live_provisional",
+        premiumUpdatedAtMs: provTs,
+        premiumLagMs: Math.max(0, Math.round(exchangeNowMs - provTs)),
+        latestClosedAtMs,
+        premiumBarStartTs: null,
+        isPremiumStale: false,
+      };
+    }
+    // Kline provisional bars have future close times and open times that do not represent last tick time.
+    return {
+      pNowSource: "live_provisional",
+      premiumUpdatedAtMs: null,
+      premiumLagMs: null,
+      latestClosedAtMs,
+      premiumBarStartTs: provTs,
+      isPremiumStale: false,
+    };
+  }
+  if (usedSource === "twap_series") {
+    const closedValid =
+      latestClosedAtMs !== null &&
+      isValidEpochMs(exchangeNowMs) &&
+      latestClosedAtMs <= exchangeNowMs;
+    const premiumUpdatedAtMs = closedValid ? latestClosedAtMs : null;
+    const premiumLagMs = closedValid
+      ? Math.max(0, Math.round(exchangeNowMs - latestClosedAtMs))
+      : null;
+    const isStale = (twap?.trailingMissingCount || 0) > 0;
+    return {
+      pNowSource: isStale ? "stale_last_close" : "latest_confirmed",
+      premiumUpdatedAtMs,
+      premiumLagMs,
+      latestClosedAtMs,
+      premiumBarStartTs: null,
+      isPremiumStale: isStale,
+    };
+  }
+  return {
+    pNowSource: "unavailable",
+    premiumUpdatedAtMs: null,
+    premiumLagMs: null,
+    latestClosedAtMs,
+    premiumBarStartTs: null,
+    isPremiumStale: false,
+  };
+}
+
+function computeAwaitingPeriodData(venueId, twap, pNow, isProxy, isSettled, isExpired) {
+  if (isSettled || isExpired) return false;
+  if (venueId === "hyperliquid") return !Number.isFinite(pNow) || twap?.dataSufficient === false;
+  if (!twap) return true;
+  if ((twap.observedCount || 0) > 0) return false;
+  if (Number.isFinite(twap.provisionalPremium)) return false;
+  // OKX native current-period fr.premium allows prediction at k=0 before first sample closes.
+  if (venueId === "okx" && !isProxy && Number.isFinite(pNow) && (twap.expectedPastCount || 0) === 0) {
+    return false;
+  }
+  return true;
+}
+
+function shouldQueryLatestSettled(options, tStartMs, tEndMs, exchangeNowMs) {
+  const prevFundingTime = parseStrictFinite(options?.previousFundingTime);
+  if (!Number.isFinite(prevFundingTime)) return false;
+  // Only query latest settlement history when rolling into a newer period across a multi-period gap
+  // or when >1h has elapsed since the previous settlement. Stale/overlapping cycles fail fast locally.
+  if (Number.isFinite(tEndMs) && tEndMs <= prevFundingTime) return false;
+  if (tStartMs < prevFundingTime - 60000) return false;
+  return (
+    tStartMs > prevFundingTime + 60000 ||
+    exchangeNowMs - prevFundingTime > 3600000
+  );
+}
+
+function buildStalePremiumNote(venueName, freshness) {
+  if (!freshness?.isPremiumStale) return null;
+  const lagText = Number.isFinite(freshness.premiumLagMs)
+    ? ` ${Math.round(freshness.premiumLagMs / 1000)}s`
+    : "";
+  if (freshness.pNowSource === "stale_last_close") {
+    return `${venueName} 溢价滞后${lagText}：当前沿用上次收盘溢价，已排除出确定性汇总`;
+  }
+  return `${venueName} 溢价数据滞后${lagText}，请留意时效性`;
 }
 
 // 1. Binance (Tier 1 native premiumIndexKlines; 1h=equal, >1h=linear)
@@ -467,7 +626,27 @@ async function tryFetchBinanceStyleSettled(baseUrl, symbol, tStartMs, tEndMs) {
   }
 }
 
-async function fetchBinance(base) {
+async function tryFetchBinanceStyleLatestSettledTime(baseUrl, symbol, maxTimeMs) {
+  try {
+    const rows = await fetchJson(
+      `${baseUrl}?symbol=${encodeURIComponent(symbol)}&limit=5`,
+      { stage: "fundingRate" }
+    );
+    if (!Array.isArray(rows)) return null;
+    let latestFt = -Infinity;
+    for (const r of rows) {
+      const ft = parseStrictFinite(r?.fundingTime);
+      if (Number.isFinite(ft) && ft <= maxTimeMs + 60000 && ft > latestFt) {
+        latestFt = ft;
+      }
+    }
+    return Number.isFinite(latestFt) ? latestFt : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBinance(base, options = {}) {
   const meta = EXCHANGE_ORDER[0];
   const catalog = await getBinanceCatalog();
   const match = pickFromMap(catalog, buildLinearCandidates(base, "USDT"));
@@ -477,9 +656,10 @@ async function fetchBinance(base) {
   const { symbol, multiplier, meta: symInfo } = match;
   const fi = symInfo.fundingInfo;
   const rawIv = fi ? parseStrictFinite(fi.fundingIntervalHours) : NaN;
+  const hasValidIv = Number.isFinite(rawIv) && rawIv > 0;
   const rawMax = fi ? parseStrictFinite(fi.adjustedFundingRateCap) : NaN;
   const rawMin = fi ? parseStrictFinite(fi.adjustedFundingRateFloor) : NaN;
-  const intervalHours = Number.isFinite(rawIv) && rawIv > 0 ? rawIv : 8;
+  const intervalHours = hasValidIv ? rawIv : 8;
   const fMax = Number.isFinite(rawMax) ? rawMax : 0.02;
   const fMin = Number.isFinite(rawMin) ? rawMin : -0.02;
 
@@ -527,15 +707,29 @@ async function fetchBinance(base) {
     weightMode,
     nowMs: clock.exchangeNowMs,
     windowMode: "start_inclusive",
+    sampleTimeKind: "bar_open",
   });
 
-  const pNow = Number.isFinite(twap.provisionalPremium)
+  const seriesLatest = pickLatestNumeric(twap.series);
+  const pNowSourceKey = Number.isFinite(twap.provisionalPremium)
+    ? "twap_provisional"
+    : Number.isFinite(seriesLatest)
+      ? "twap_series"
+      : "none";
+  const pNow = pNowSourceKey === "twap_provisional"
     ? twap.provisionalPremium
-    : Number.isFinite(pickLatestNumeric(twap.series))
-      ? pickLatestNumeric(twap.series)
+    : pNowSourceKey === "twap_series"
+      ? seriesLatest
       : NaN;
+  const freshness = resolvePremiumFreshness({
+    twap,
+    pNow,
+    usedSource: pNowSourceKey,
+    exchangeNowMs: clock.exchangeNowMs,
+  });
 
   let settled = null;
+  let latestSettledTimeMs = null;
   if (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) {
     settled = await tryFetchBinanceStyleSettled(
       "https://fapi.binance.com/fapi/v1/fundingRate",
@@ -543,11 +737,21 @@ async function fetchBinance(base) {
       tStartMs,
       tEndMs
     );
+    if (settled && Number.isFinite(settled.fundingTime)) {
+      latestSettledTimeMs = settled.fundingTime;
+    }
+  } else if (shouldQueryLatestSettled(options, tStartMs, tEndMs, clock.exchangeNowMs)) {
+    latestSettledTimeMs = await tryFetchBinanceStyleLatestSettledTime(
+      "https://fapi.binance.com/fapi/v1/fundingRate",
+      symbol,
+      clock.exchangeNowMs
+    );
   }
   const isExpired = computeIsExpired(tEndMs, clock.exchangeNowMs, settled, twap, false);
+  const awaitingPeriodData = computeAwaitingPeriodData(meta.id, twap, pNow, false, Boolean(settled), isExpired);
 
   const notes = [];
-  if (!Number.isFinite(rawIv) || !Number.isFinite(rawMax) || !Number.isFinite(rawMin)) {
+  if (!hasValidIv || !Number.isFinite(rawMax) || !Number.isFinite(rawMin)) {
     notes.push("未见于 fundingInfo 或字段缺失，按本地默认 8h / ±2% 处理");
   }
   if (weightMode === "equal") {
@@ -556,6 +760,8 @@ async function fetchBinance(base) {
   if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
     notes.push(`Binance 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（未影响服务器倒计时）`);
   }
+  const staleNote = buildStalePremiumNote(meta.name, freshness);
+  if (staleNote) notes.push(staleNote);
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
   }
@@ -585,12 +791,15 @@ async function fetchBinance(base) {
     exchangeNowMs: clock.exchangeNowMs,
     quoteUpdatedAtMs,
     quoteLagMs,
+    ...freshness,
+    awaitingPeriodData,
+    latestSettledTimeMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
     isExpired,
     paramSources: {
-      intervalHours: Number.isFinite(rawIv) ? "fundingInfo" : "fallback_default",
+      intervalHours: hasValidIv ? "fundingInfo" : "fallback_default",
       limits: Number.isFinite(rawMax) && Number.isFinite(rawMin) ? "fundingInfo" : "fallback_default",
       interest8h: Number.isFinite(rawInterest) ? "premiumIndex" : "fallback_default",
     },
@@ -654,27 +863,32 @@ async function fetchBybitKlinesPaginated(symbol, tStartMs, tEndMs) {
   return rows;
 }
 
-async function tryFetchBybitSettled(symbol, tEndMs) {
+async function tryFetchBybitHistory(symbol, tEndMs, maxTimeMs) {
   try {
     const res = await fetchJson(
       `https://api.bybit.com/v5/market/funding/history?category=linear&symbol=${encodeURIComponent(symbol)}&limit=3`,
       { stage: "funding-history" }
     );
-    if (res.retCode !== 0) return null;
+    if (res.retCode !== 0) return { settled: null, latestSettledTimeMs: null };
+    let settled = null;
+    let latestFt = -Infinity;
     for (const r of res.result?.list || []) {
       const ft = parseStrictFinite(r.fundingRateTimestamp);
       const fr = parseStrictFinite(r.fundingRate);
-      if (Number.isFinite(ft) && Number.isFinite(fr) && Math.abs(ft - tEndMs) <= 60000) {
-        return { fundingTime: ft, fundingRate: fr };
+      if (Number.isFinite(ft) && ft <= maxTimeMs + 60000 && ft > latestFt) {
+        latestFt = ft;
+      }
+      if (!settled && Number.isFinite(ft) && Number.isFinite(fr) && Math.abs(ft - tEndMs) <= 60000) {
+        settled = { fundingTime: ft, fundingRate: fr };
       }
     }
-    return null;
+    return { settled, latestSettledTimeMs: Number.isFinite(latestFt) ? latestFt : null };
   } catch {
-    return null;
+    return { settled: null, latestSettledTimeMs: null };
   }
 }
 
-async function fetchBybit(base) {
+async function fetchBybit(base, options = {}) {
   const meta = EXCHANGE_ORDER[1];
   const catalog = await getBybitCatalog();
   const match = pickFromMap(catalog, buildLinearCandidates(base, "USDT"));
@@ -683,9 +897,10 @@ async function fetchBybit(base) {
   }
   const { symbol, multiplier, meta: inst } = match;
   const rawIvMin = parseStrictFinite(inst.fundingInterval);
+  const hasValidIvMin = Number.isFinite(rawIvMin) && rawIvMin > 0;
   const rawMax = parseStrictFinite(inst.upperFundingRate);
   const rawMin = parseStrictFinite(inst.lowerFundingRate);
-  const intervalHours = Number.isFinite(rawIvMin) && rawIvMin > 0 ? rawIvMin / 60 : 8;
+  const intervalHours = hasValidIvMin ? rawIvMin / 60 : 8;
   const fMax = Number.isFinite(rawMax) ? rawMax : 0.02;
   const fMin = Number.isFinite(rawMin) ? rawMin : -0.02;
 
@@ -719,22 +934,44 @@ async function fetchBybit(base) {
     weightMode,
     nowMs: clock.exchangeNowMs,
     windowMode: "start_inclusive",
+    sampleTimeKind: "bar_open",
   });
-  const pNow = Number.isFinite(twap.provisionalPremium)
+  const seriesLatest = pickLatestNumeric(twap.series);
+  const pNowSourceKey = Number.isFinite(twap.provisionalPremium)
+    ? "twap_provisional"
+    : Number.isFinite(seriesLatest)
+      ? "twap_series"
+      : "none";
+  const pNow = pNowSourceKey === "twap_provisional"
     ? twap.provisionalPremium
-    : Number.isFinite(pickLatestNumeric(twap.series))
-      ? pickLatestNumeric(twap.series)
+    : pNowSourceKey === "twap_series"
+      ? seriesLatest
       : NaN;
+  const freshness = resolvePremiumFreshness({
+    twap,
+    pNow,
+    usedSource: pNowSourceKey,
+    exchangeNowMs: clock.exchangeNowMs,
+  });
 
   let settled = null;
-  if (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) {
-    settled = await tryFetchBybitSettled(symbol, tEndMs);
+  let latestSettledTimeMs = null;
+  if (
+    (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) ||
+    shouldQueryLatestSettled(options, tStartMs, tEndMs, clock.exchangeNowMs)
+  ) {
+    const hist = await tryFetchBybitHistory(symbol, tEndMs, clock.exchangeNowMs);
+    settled = clock.exchangeNowMs >= tEndMs ? hist.settled : null;
+    latestSettledTimeMs = hist.latestSettledTimeMs;
   }
   const isExpired = computeIsExpired(tEndMs, clock.exchangeNowMs, settled, twap, false);
+  const awaitingPeriodData = computeAwaitingPeriodData(meta.id, twap, pNow, false, Boolean(settled), isExpired);
 
   const notes = [
     "Bybit 公开 API 不返回单合约基准利率，默认按 0.01%/8h 计算；零利率例外合约请以官方帮助中心为准",
   ];
+  const staleNote = buildStalePremiumNote(meta.name, freshness);
+  if (staleNote) notes.push(staleNote);
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
   }
@@ -761,12 +998,15 @@ async function fetchBybit(base) {
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
     exchangeNowMs: clock.exchangeNowMs,
+    ...freshness,
+    awaitingPeriodData,
+    latestSettledTimeMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
     isExpired,
     paramSources: {
-      intervalHours: Number.isFinite(rawIvMin) ? "instruments-info" : "fallback_default",
+      intervalHours: hasValidIvMin ? "instruments-info" : "fallback_default",
       limits: Number.isFinite(rawMax) && Number.isFinite(rawMin) ? "instruments-info" : "fallback_default",
       interest8h: "fallback_default_0.01pct",
     },
@@ -811,7 +1051,7 @@ async function getAsterCatalog() {
   });
 }
 
-async function fetchAster(base) {
+async function fetchAster(base, options = {}) {
   const meta = EXCHANGE_ORDER[2];
   const catalog = await getAsterCatalog();
   const match = pickFromMap(catalog, buildLinearCandidates(base, "USDT"));
@@ -820,9 +1060,10 @@ async function fetchAster(base) {
   }
   const { symbol, multiplier, meta: fi } = match;
   const rawIv = fi ? parseStrictFinite(fi.fundingIntervalHours) : NaN;
+  const hasValidIv = Number.isFinite(rawIv) && rawIv > 0;
   const rawMax = fi ? parseStrictFinite(fi.fundingFeeCap ?? fi.adjustedFundingRateCap) : NaN;
   const rawMin = fi ? parseStrictFinite(fi.fundingFeeFloor ?? fi.adjustedFundingRateFloor) : NaN;
-  const intervalHours = Number.isFinite(rawIv) && rawIv > 0 ? rawIv : 8;
+  const intervalHours = hasValidIv ? rawIv : 8;
   const fMax = Number.isFinite(rawMax) ? rawMax : 0.02;
   const fMin = Number.isFinite(rawMin) ? rawMin : -0.02;
 
@@ -874,14 +1115,28 @@ async function fetchAster(base) {
     weightMode,
     nowMs: clock.exchangeNowMs,
     windowMode: "start_inclusive",
+    sampleTimeKind: "bar_open",
   });
-  const pNow = Number.isFinite(twap.provisionalPremium)
+  const seriesLatest = pickLatestNumeric(twap.series);
+  const pNowSourceKey = Number.isFinite(twap.provisionalPremium)
+    ? "twap_provisional"
+    : Number.isFinite(seriesLatest)
+      ? "twap_series"
+      : "none";
+  const pNow = pNowSourceKey === "twap_provisional"
     ? twap.provisionalPremium
-    : Number.isFinite(pickLatestNumeric(twap.series))
-      ? pickLatestNumeric(twap.series)
+    : pNowSourceKey === "twap_series"
+      ? seriesLatest
       : NaN;
+  const freshness = resolvePremiumFreshness({
+    twap,
+    pNow,
+    usedSource: pNowSourceKey,
+    exchangeNowMs: clock.exchangeNowMs,
+  });
 
   let settled = null;
+  let latestSettledTimeMs = null;
   if (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) {
     settled = await tryFetchBinanceStyleSettled(
       "https://fapi.asterdex.com/fapi/v1/fundingRate",
@@ -889,11 +1144,21 @@ async function fetchAster(base) {
       tStartMs,
       tEndMs
     );
+    if (settled && Number.isFinite(settled.fundingTime)) {
+      latestSettledTimeMs = settled.fundingTime;
+    }
+  } else if (shouldQueryLatestSettled(options, tStartMs, tEndMs, clock.exchangeNowMs)) {
+    latestSettledTimeMs = await tryFetchBinanceStyleLatestSettledTime(
+      "https://fapi.asterdex.com/fapi/v1/fundingRate",
+      symbol,
+      clock.exchangeNowMs
+    );
   }
   const isExpired = computeIsExpired(tEndMs, clock.exchangeNowMs, settled, twap, false);
+  const awaitingPeriodData = computeAwaitingPeriodData(meta.id, twap, pNow, false, Boolean(settled), isExpired);
 
   const notes = [];
-  if (!Number.isFinite(rawIv) || !Number.isFinite(rawMax) || !Number.isFinite(rawMin)) {
+  if (!hasValidIv || !Number.isFinite(rawMax) || !Number.isFinite(rawMin)) {
     notes.push("未见于 fundingInfo 或字段缺失，按本地默认 8h / ±2% 处理");
   }
   if (weightMode === "equal") {
@@ -902,6 +1167,8 @@ async function fetchAster(base) {
   if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
     notes.push(`Aster 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（未影响服务器倒计时）`);
   }
+  const staleNote = buildStalePremiumNote(meta.name, freshness);
+  if (staleNote) notes.push(staleNote);
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
   }
@@ -931,12 +1198,15 @@ async function fetchAster(base) {
     exchangeNowMs: clock.exchangeNowMs,
     quoteUpdatedAtMs,
     quoteLagMs,
+    ...freshness,
+    awaitingPeriodData,
+    latestSettledTimeMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
     isExpired,
     paramSources: {
-      intervalHours: Number.isFinite(rawIv) ? "fundingInfo" : "fallback_default",
+      intervalHours: hasValidIv ? "fundingInfo" : "fallback_default",
       limits: Number.isFinite(rawMax) && Number.isFinite(rawMin) ? "fundingInfo" : "fallback_default",
       interest8h: Number.isFinite(rawPiInterest)
         ? "premiumIndex"
@@ -1050,7 +1320,7 @@ async function fetchOkxCandlesPaginated(endpoint, instId, tStartMs, maxPages = 3
   return out;
 }
 
-async function fetchOkx(base) {
+async function fetchOkx(base, options = {}) {
   const meta = EXCHANGE_ORDER[3];
   const directInstId = `${base}-USDT-SWAP`;
   let instId = directInstId;
@@ -1112,15 +1382,21 @@ async function fetchOkx(base) {
   }
   const nextFundingTime = parseStrictFinite(fr.nextFundingTime);
   const prevFundingTime = parseStrictFinite(fr.prevFundingTime);
-  const rawInterval =
-    Number.isFinite(fundingTime) && Number.isFinite(prevFundingTime) && fundingTime > prevFundingTime
-      ? (fundingTime - prevFundingTime) / 3600000
-      : Number.isFinite(nextFundingTime) && Number.isFinite(fundingTime) && nextFundingTime > fundingTime
-        ? (nextFundingTime - fundingTime) / 3600000
-        : NaN;
+  const hasPrevIv = Number.isFinite(fundingTime) && Number.isFinite(prevFundingTime) && fundingTime > prevFundingTime;
+  const hasNextIv = Number.isFinite(nextFundingTime) && Number.isFinite(fundingTime) && nextFundingTime > fundingTime;
+  const rawInterval = hasPrevIv
+    ? (fundingTime - prevFundingTime) / 3600000
+    : hasNextIv
+      ? (nextFundingTime - fundingTime) / 3600000
+      : NaN;
   const intervalHours = Number.isFinite(rawInterval) && rawInterval > 0
     ? Math.max(1, Math.round(rawInterval * 100) / 100)
     : 8;
+  const okxIntervalSource = !Number.isFinite(rawInterval) || rawInterval <= 0
+    ? "fallback_default"
+    : hasPrevIv
+      ? "funding-rate-prev"
+      : "funding-rate-next";
   const tEndMs = roundToMinuteMs(fundingTime);
   const tStartMs = tEndMs - intervalHours * 3600000;
   const isNextPeriod = fr.method === "next_period";
@@ -1142,7 +1418,7 @@ async function fetchOkx(base) {
 
   try {
     samples = await fetchOkxPremiumHistoryPaginated(instId, tStartMs, 12);
-    if (samples.length === 0) {
+    if (samples.length === 0 && clock.exchangeNowMs - tStartMs >= 60000) {
       throw new Error("[premium-history] 返回为空");
     }
   } catch (err) {
@@ -1166,6 +1442,7 @@ async function fetchOkx(base) {
     weightMode: "linear",
     nowMs: clock.exchangeNowMs,
     windowMode: "start_inclusive",
+    sampleTimeKind: isProxy ? "bar_open" : "sample_ts",
   });
 
   // Pause prediction on legacy formulaType="noRate" whose rules are not verified in this engine.
@@ -1176,11 +1453,28 @@ async function fetchOkx(base) {
   }
 
   const liveFrPrem = parseStrictFinite(fr.premium);
-  let pNow = Number.isFinite(liveFrPrem)
-    ? liveFrPrem
+  const seriesLatest = pickLatestNumeric(twap.series);
+  const pNowSourceKey = Number.isFinite(liveFrPrem)
+    ? "okx_fr_premium"
     : Number.isFinite(twap.provisionalPremium)
+      ? "twap_provisional"
+      : Number.isFinite(seriesLatest)
+        ? "twap_series"
+        : "none";
+  const pNow = pNowSourceKey === "okx_fr_premium"
+    ? liveFrPrem
+    : pNowSourceKey === "twap_provisional"
       ? twap.provisionalPremium
-      : pickLatestNumeric(twap.series);
+      : pNowSourceKey === "twap_series"
+        ? seriesLatest
+        : NaN;
+  const freshness = resolvePremiumFreshness({
+    twap,
+    pNow,
+    usedSource: pNowSourceKey,
+    liveQuoteTsMs: quoteUpdatedAtMs,
+    exchangeNowMs: clock.exchangeNowMs,
+  });
 
   const lockedPeriod = isNextPeriod
     ? {
@@ -1196,6 +1490,7 @@ async function fetchOkx(base) {
   let isSettled = false;
   let settledFundingRate = null;
   let settledFundingTime = null;
+  let latestSettledTimeMs = null;
   if (
     !isNextPeriod &&
     fr.settState === "settled" &&
@@ -1206,29 +1501,40 @@ async function fetchOkx(base) {
     isSettled = true;
     settledFundingRate = parseStrictFinite(fr.settFundingRate);
     settledFundingTime = prevFundingTime;
-  } else if (!isNextPeriod && Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) {
+    latestSettledTimeMs = prevFundingTime;
+  } else if (
+    (!isNextPeriod && Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) ||
+    shouldQueryLatestSettled(options, tStartMs, tEndMs, clock.exchangeNowMs)
+  ) {
     try {
       const hRes = await fetchJson(
         `https://www.okx.com/api/v5/public/funding-rate-history?instId=${encodeURIComponent(instId)}&limit=3`,
         { stage: "funding-rate-history" }
       );
       if (hRes.code === "0") {
+        let latestFt = -Infinity;
         for (const r of hRes.data || []) {
           const ft = parseStrictFinite(r.fundingTime);
           const rate = parseStrictFinite(r.realizedRate ?? r.fundingRate);
-          if (Number.isFinite(ft) && Number.isFinite(rate) && Math.abs(ft - tEndMs) <= 60000) {
+          if (Number.isFinite(ft) && ft <= clock.exchangeNowMs + 60000 && ft > latestFt) {
+            latestFt = ft;
+          }
+          if (!isNextPeriod && !isSettled && clock.exchangeNowMs >= tEndMs && Number.isFinite(ft) && Number.isFinite(rate) && Math.abs(ft - tEndMs) <= 60000) {
             isSettled = true;
             settledFundingRate = rate;
             settledFundingTime = ft;
-            break;
           }
         }
+        if (Number.isFinite(latestFt)) latestSettledTimeMs = latestFt;
       }
     } catch {
       // ignore optional settled check error
     }
   }
   const isExpired = computeIsExpired(tEndMs, clock.exchangeNowMs, isSettled, twap, isProxy);
+  const awaitingPeriodData = isUnsupportedFormula
+    ? false
+    : computeAwaitingPeriodData(meta.id, twap, pNow, isProxy, isSettled, isExpired);
 
   const notes = [];
   if (isDegraded) {
@@ -1240,6 +1546,8 @@ async function fetchOkx(base) {
   if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
     notes.push(`OKX 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（倒计时仍以服务器时钟为准）`);
   }
+  const staleNote = buildStalePremiumNote(meta.name, freshness);
+  if (staleNote) notes.push(staleNote);
   if (isNextPeriod) {
     notes.push("OKX method = next_period：下节点费率已固定，情景推演仅作用于后续可预测节点，不改变已锁定费率");
   }
@@ -1283,18 +1591,22 @@ async function fetchOkx(base) {
     exchangeNowMs: clock.exchangeNowMs,
     quoteUpdatedAtMs,
     quoteLagMs,
+    ...freshness,
+    awaitingPeriodData,
+    latestSettledTimeMs,
     isSettled,
     settledFundingRate,
     settledFundingTime,
     isExpired,
     paramSources: {
-      intervalHours: Number.isFinite(rawInterval) ? "funding-rate" : "fallback_default",
+      intervalHours: okxIntervalSource,
       limits: Number.isFinite(rawMin) && Number.isFinite(rawMax) ? "funding-rate" : "fallback_default",
       interest8h: Number.isFinite(rawInterest) ? "funding-rate" : "fallback_default",
     },
     notes,
     flags: {
       okxNextPeriod: isNextPeriod,
+      unsupportedFormula: isUnsupportedFormula,
       hlCapped: false,
       hlDeadzone: false,
       capDefaulted: !Number.isFinite(rawMin) || !Number.isFinite(rawMax),
@@ -1344,7 +1656,7 @@ async function fetchGatePremiumIndexPaginated(pair, tStartMs, toMs) {
   return out;
 }
 
-async function fetchGate(base) {
+async function fetchGate(base, options = {}) {
   const meta = EXCHANGE_ORDER[4];
   const catalog = await getGateCatalog();
   const candidates = MULTIPLIERS.map((m) => ({
@@ -1362,7 +1674,8 @@ async function fetchGate(base) {
   );
   const clock = resolveClockInfo(NaN, httpDate, reqMidMs);
   const rawIvSec = parseStrictFinite(ct.funding_interval);
-  const intervalHours = Number.isFinite(rawIvSec) && rawIvSec > 0 ? rawIvSec / 3600 : 8;
+  const hasValidIvSec = Number.isFinite(rawIvSec) && rawIvSec > 0;
+  const intervalHours = hasValidIvSec ? rawIvSec / 3600 : 8;
   const nextApplySec = parseStrictFinite(ct.funding_next_apply);
   if (!Number.isFinite(nextApplySec)) {
     throw new Error("[contract-detail] funding_next_apply 无效");
@@ -1444,12 +1757,21 @@ async function fetchGate(base) {
     weightMode: "linear",
     nowMs: clock.exchangeNowMs,
     windowMode: gateWindowMode,
+    sampleTimeKind: gateWindowMode === "end_inclusive" ? "bar_close" : "bar_open",
   });
 
   // Prefer latest native premium sample (provisional or latest observed).
-  let pNow = Number.isFinite(twap.provisionalPremium)
+  const seriesLatest = pickLatestNumeric(twap.series);
+  let pNowSourceKey = Number.isFinite(twap.provisionalPremium)
+    ? "twap_provisional"
+    : Number.isFinite(seriesLatest)
+      ? "twap_series"
+      : "none";
+  let pNow = pNowSourceKey === "twap_provisional"
     ? twap.provisionalPremium
-    : pickLatestNumeric(twap.series);
+    : pNowSourceKey === "twap_series"
+      ? seriesLatest
+      : NaN;
   let pNowProxyFallback = false;
   if (!Number.isFinite(pNow) && isProxy) {
     const liveMark = parseStrictFinite(ct.mark_price);
@@ -1459,27 +1781,43 @@ async function fetchGate(base) {
       pNowProxyFallback = true;
     }
   }
+  const freshness = resolvePremiumFreshness({
+    twap,
+    pNow,
+    usedSource: pNowSourceKey,
+    exchangeNowMs: clock.exchangeNowMs,
+    isProxyFallback: pNowProxyFallback,
+  });
 
   let settled = null;
-  if (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) {
+  let latestSettledTimeMs = null;
+  if (
+    (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) ||
+    shouldQueryLatestSettled(options, tStartMs, tEndMs, clock.exchangeNowMs)
+  ) {
     try {
       const rows = await fetchJson(
         `https://api.gateio.ws/api/v4/futures/usdt/funding_rate?contract=${encodeURIComponent(pair)}&limit=3`,
         { stage: "funding_rate" }
       );
+      let latestFt = -Infinity;
       for (const r of Array.isArray(rows) ? rows : []) {
         const ft = parseStrictFinite(r?.t) * 1000;
         const rate = parseStrictFinite(r?.r);
-        if (Number.isFinite(ft) && Number.isFinite(rate) && Math.abs(ft - tEndMs) <= 60000) {
+        if (Number.isFinite(ft) && ft <= clock.exchangeNowMs + 60000 && ft > latestFt) {
+          latestFt = ft;
+        }
+        if (!settled && clock.exchangeNowMs >= tEndMs && Number.isFinite(ft) && Number.isFinite(rate) && Math.abs(ft - tEndMs) <= 60000) {
           settled = { fundingTime: ft, fundingRate: rate };
-          break;
         }
       }
+      if (Number.isFinite(latestFt)) latestSettledTimeMs = latestFt;
     } catch {
       // ignore optional settled check error
     }
   }
   const isExpired = computeIsExpired(tEndMs, clock.exchangeNowMs, settled, twap, isProxy);
+  const awaitingPeriodData = computeAwaitingPeriodData(meta.id, twap, pNow, isProxy, Boolean(settled), isExpired);
 
   const notes = [
     Number.isFinite(rawDailyInterest)
@@ -1492,6 +1830,8 @@ async function fetchGate(base) {
   if (pNowProxyFallback) {
     notes.push("实时溢价暂由 Mark-Index 代理估算");
   }
+  const staleNote = buildStalePremiumNote(meta.name, freshness);
+  if (staleNote) notes.push(staleNote);
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
   }
@@ -1525,12 +1865,15 @@ async function fetchGate(base) {
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
     exchangeNowMs: clock.exchangeNowMs,
+    ...freshness,
+    awaitingPeriodData,
+    latestSettledTimeMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
     isExpired,
     paramSources: {
-      intervalHours: Number.isFinite(rawIvSec) ? "contracts" : "fallback_default",
+      intervalHours: hasValidIvSec ? "contracts" : "fallback_default",
       limits: Number.isFinite(rawLimit) ? "contracts" : "fallback_default",
       interest8h: Number.isFinite(rawDailyInterest) ? "contracts_daily_div3" : "fallback_default",
     },
@@ -1641,7 +1984,7 @@ async function fetchBitgetCandlesPaginated(endpoint, symbol, tStartMs, nowMs, ma
   return out;
 }
 
-async function fetchBitget(base) {
+async function fetchBitget(base, options = {}) {
   const meta = EXCHANGE_ORDER[5];
   const catalog = await getBitgetCatalog();
   const match = pickFromMap(catalog, buildLinearCandidates(base, "USDT"));
@@ -1671,7 +2014,16 @@ async function fetchBitget(base) {
   const clock = resolveClockInfo(frRes?.requestTime, frWrap.httpDate, frWrap.reqMidMs);
   const fr = frRes.data[0];
   const tk = tkRes.data[0];
-  const rawIv = parseStrictFinite(fr.fundingRateInterval ?? ct.fundInterval);
+  const { quoteUpdatedAtMs, quoteLagMs } = computeQuoteLagMs(tk?.ts, clock.exchangeNowMs);
+  const rawFrIv = parseStrictFinite(fr.fundingRateInterval);
+  const rawCtIv = parseStrictFinite(ct.fundInterval);
+  const rawIv = Number.isFinite(rawFrIv) && rawFrIv > 0 ? rawFrIv : rawCtIv;
+  const bitgetIvSource =
+    Number.isFinite(rawFrIv) && rawFrIv > 0
+      ? "current-fund-rate"
+      : Number.isFinite(rawCtIv) && rawCtIv > 0
+        ? "fallback_contracts_cache"
+        : "fallback_default";
   const rawMin = parseStrictFinite(fr.minFundingRate ?? ct.minFundingRate);
   const rawMax = parseStrictFinite(fr.maxFundingRate ?? ct.maxFundingRate);
   const intervalHours = Number.isFinite(rawIv) && rawIv > 0 ? rawIv : 8;
@@ -1694,7 +2046,7 @@ async function fetchBitget(base) {
 
   try {
     samples = await fetchBitgetV3PremiumCandles(symbol, tStartMs, clock.exchangeNowMs);
-    if (samples.length === 0) {
+    if (samples.length === 0 && clock.exchangeNowMs - tStartMs >= 60000) {
       throw new Error("[v3-premium-candles] 返回为空");
     }
   } catch (err) {
@@ -1718,11 +2070,20 @@ async function fetchBitget(base) {
     weightMode: "linear",
     nowMs: clock.exchangeNowMs,
     windowMode: "start_inclusive",
+    sampleTimeKind: "bar_open",
   });
 
-  let pNow = Number.isFinite(twap.provisionalPremium)
+  const seriesLatest = pickLatestNumeric(twap.series);
+  const pNowSourceKey = Number.isFinite(twap.provisionalPremium)
+    ? "twap_provisional"
+    : Number.isFinite(seriesLatest)
+      ? "twap_series"
+      : "none";
+  let pNow = pNowSourceKey === "twap_provisional"
     ? twap.provisionalPremium
-    : pickLatestNumeric(twap.series);
+    : pNowSourceKey === "twap_series"
+      ? seriesLatest
+      : NaN;
   let pNowProxyFallback = false;
   if (!Number.isFinite(pNow) && isProxy) {
     const liveMark = parseStrictFinite(tk.markPrice);
@@ -1732,29 +2093,45 @@ async function fetchBitget(base) {
       pNowProxyFallback = true;
     }
   }
+  const freshness = resolvePremiumFreshness({
+    twap,
+    pNow,
+    usedSource: pNowSourceKey,
+    exchangeNowMs: clock.exchangeNowMs,
+    isProxyFallback: pNowProxyFallback,
+  });
 
   let settled = null;
-  if (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) {
+  let latestSettledTimeMs = null;
+  if (
+    (Number.isFinite(tEndMs) && clock.exchangeNowMs >= tEndMs) ||
+    shouldQueryLatestSettled(options, tStartMs, tEndMs, clock.exchangeNowMs)
+  ) {
     try {
       const hRes = await fetchJson(
         `https://api.bitget.com/api/v2/mix/market/history-fund-rate?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES&pageSize=3`,
         { stage: "history-fund-rate" }
       );
       if (hRes.code === "00000") {
+        let latestFt = -Infinity;
         for (const r of hRes.data || []) {
           const ft = parseStrictFinite(r?.fundingTime);
           const rate = parseStrictFinite(r?.fundingRate);
-          if (Number.isFinite(ft) && Number.isFinite(rate) && Math.abs(ft - tEndMs) <= 60000) {
+          if (Number.isFinite(ft) && ft <= clock.exchangeNowMs + 60000 && ft > latestFt) {
+            latestFt = ft;
+          }
+          if (!settled && clock.exchangeNowMs >= tEndMs && Number.isFinite(ft) && Number.isFinite(rate) && Math.abs(ft - tEndMs) <= 60000) {
             settled = { fundingTime: ft, fundingRate: rate };
-            break;
           }
         }
+        if (Number.isFinite(latestFt)) latestSettledTimeMs = latestFt;
       }
     } catch {
       // ignore optional settled check error
     }
   }
   const isExpired = computeIsExpired(tEndMs, clock.exchangeNowMs, settled, twap, isProxy);
+  const awaitingPeriodData = computeAwaitingPeriodData(meta.id, twap, pNow, isProxy, Boolean(settled), isExpired);
 
   const notes = [];
   if (isDegraded) {
@@ -1765,6 +2142,11 @@ async function fetchBitget(base) {
   if (pNowProxyFallback) {
     notes.push("实时溢价暂由 Mark-Index 代理估算");
   }
+  if (Number.isFinite(quoteLagMs) && quoteLagMs >= 15000) {
+    notes.push(`Bitget 行情更新滞后 ${Math.round(quoteLagMs / 1000)}s（未影响服务器倒计时）`);
+  }
+  const staleNote = buildStalePremiumNote(meta.name, freshness);
+  if (staleNote) notes.push(staleNote);
   if (twap.filledCount > 0) {
     notes.push(`历史内部缺口已有限前向填充 ${twap.filledCount} 分钟`);
   }
@@ -1796,12 +2178,17 @@ async function fetchBitget(base) {
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
     exchangeNowMs: clock.exchangeNowMs,
+    quoteUpdatedAtMs,
+    quoteLagMs,
+    ...freshness,
+    awaitingPeriodData,
+    latestSettledTimeMs,
     isSettled: Boolean(settled),
     settledFundingRate: settled ? settled.fundingRate : null,
     settledFundingTime: settled ? settled.fundingTime : null,
     isExpired,
     paramSources: {
-      intervalHours: Number.isFinite(rawIv) ? "current-fund-rate" : "fallback_default",
+      intervalHours: bitgetIvSource,
       limits: Number.isFinite(rawMin) && Number.isFinite(rawMax) ? "current-fund-rate" : "fallback_default",
       interest8h: "fallback_default_0.01pct",
     },
@@ -1899,6 +2286,12 @@ async function fetchHyperliquid(base) {
   const liveFunding = parseStrictFinite(hit.ctx.funding);
   const livePremium = parseStrictFinite(hit.ctx.premium);
   const hl = computeHyperliquidState(liveFunding, livePremium, clock.exchangeNowMs);
+  const hlFreshness = resolvePremiumFreshness({
+    twap: hl,
+    pNow: livePremium,
+    usedSource: "hl_ctx_premium",
+    exchangeNowMs: clock.exchangeNowMs,
+  });
 
   const notes = [
     "Hyperliquid 公开快照仅提供实时 ctx.funding / ctx.premium，已过采样数为时间估算值（非真实采集条数），且 ctx.funding 与本小时 5s 累计时点同步性未获历史接口直证",
@@ -1956,6 +2349,8 @@ async function fetchHyperliquid(base) {
     timeSource: clock.timeSource,
     clockOffsetMs: clock.clockOffsetMs,
     exchangeNowMs: clock.exchangeNowMs,
+    ...hlFreshness,
+    awaitingPeriodData: !Number.isFinite(livePremium) || !hl.dataSufficient,
     isSettled: false,
     settledFundingRate: null,
     settledFundingTime: null,
@@ -1989,10 +2384,10 @@ const FETCHERS = {
 /**
  * Concurrently fetch one exchange, isolating errors cleanly.
  */
-export async function fetchExchange(id, base) {
+export async function fetchExchange(id, base, options = {}) {
   const meta = EXCHANGE_ORDER.find((e) => e.id === id);
   try {
-    return await FETCHERS[id](base);
+    return await FETCHERS[id](base, options);
   } catch (err) {
     return baseResult(meta, {
       status: "error",

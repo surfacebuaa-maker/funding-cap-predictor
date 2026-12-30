@@ -601,19 +601,31 @@ def py_eval_prediction(case: Dict[str, Any]) -> Dict[str, Any]:
             cap_bop = ">=" if p_cap is not None else None
             flr_bop = ">=" if p_floor is not None else None
 
-    eps = 1e-9
+    def _limit_status(val: Optional[float]) -> Optional[str]:
+        if val is None or not math.isfinite(val):
+            return None
+        pos_tol = 8.0 * sys.float_info.epsilon * max(abs(f_max), 0.0)
+        neg_tol = 8.0 * sys.float_info.epsilon * max(abs(f_min), 0.0)
+        if val >= f_max - pos_tol:
+            return "pos"
+        if val <= f_min + neg_tol:
+            return "neg"
+        return None
+
     sampling_done = bool(is_sampling_complete) and w_rem <= 0 and not has_small_miss
+    limit_hit_side = _limit_status(f_pred)
+    zero_limit_side = _limit_status(f_zero) if ((not hl_deadzone) and (not hl_capped)) else None
     if sampling_done and not is_proxy and not data_degraded and not is_hl:
         sc, sl = "awaiting_settlement", "采样完成，等待结算"
     elif f_pred is not None:
-        z_pos = (not hl_deadzone) and (not hl_capped) and f_zero is not None and f_zero >= f_max - eps
-        z_neg = (not hl_deadzone) and (not hl_capped) and f_zero is not None and f_zero <= f_min + eps
-        if f_pred >= f_max - eps:
+        z_pos = zero_limit_side == "pos"
+        z_neg = zero_limit_side == "neg"
+        if limit_hit_side == "pos":
             if z_pos and w_rem > 0 and not is_proxy and not has_small_miss and not hl_capped and not hl_deadzone:
                 sc, sl = "cap_pos_zero_rem", "剩余溢价归零仍正满"
             else:
                 sc, sl = "cap_pos", ("按假设溢价预计正满" if is_sim else "按当前溢价预计正满")
-        elif f_pred <= f_min + eps:
+        elif limit_hit_side == "neg":
             if z_neg and w_rem > 0 and not is_proxy and not has_small_miss and not hl_capped and not hl_deadzone:
                 sc, sl = "cap_neg_zero_rem", "剩余溢价归零仍负满"
             else:

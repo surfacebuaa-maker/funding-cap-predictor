@@ -1,18 +1,22 @@
 // Lightweight pure SVG mini-chart renderer for expanded row drawers.
 // Uses CSS custom properties strictly so dark and light themes stay consistent.
 
-import { getCriticalDigits, roundCriticalPct } from "./math.js?v=20261230-3";
+import {
+  formatExactPctNumber,
+  formatOneSidedBoundPct,
+  getCriticalDigits,
+  roundCriticalPct,
+} from "./math.js?v=20261230-4";
 
-function fmtPctShort(v, side = null) {
+function fmtPctShort(v, side = null, nearSettlement = false, forcedDigits = null) {
   if (!Number.isFinite(v)) return "—";
-  const digits = getCriticalDigits(v, false);
+  const digits = forcedDigits !== null ? forcedDigits : getCriticalDigits(v, nearSettlement);
   const out = side === "cap" || side === "floor"
     ? roundCriticalPct(v, side, digits)
     : v * 100;
   const rounded = Number(out.toFixed(digits));
   const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : out;
-  const sign = normalized > 0 ? "+" : "";
-  return `${sign}${normalized.toFixed(digits)}%`;
+  return formatExactPctNumber(normalized, digits, true);
 }
 
 function escapeAttr(str) {
@@ -49,6 +53,8 @@ export function renderPremiumSvg({
   mode = "zoom",
   isHyperliquid = false,
   weightMode = "linear",
+  nearSettlement = false,
+  criticalDigits = null,
   uid = "chart",
 }) {
   const W = 620;
@@ -125,18 +131,19 @@ export function renderPremiumSvg({
   const extras = [];
   const drawThreshold = (val, label, color, isTopEdge, side) => {
     if (!Number.isFinite(val)) return;
-    const formatted = fmtPctShort(val, side);
+    const d = criticalDigits !== null ? Math.max(getCriticalDigits(val, nearSettlement), criticalDigits) : getCriticalDigits(val, nearSettlement);
+    const formatted = fmtPctShort(val, side, nearSettlement, d);
     if (val >= yMin && val <= yMax) {
       const y = yOf(val);
       extras.push(
-        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="${color}" stroke-width="1.25" stroke-dasharray="5,4" opacity="0.9" />` +
-          `<text x="${padL + plotW + 6}" y="${(y + 3.5).toFixed(1)}" fill="${color}" font-size="9.2" font-weight="600" font-family="ui-monospace, Menlo, monospace">${escapeAttr(label)} ${escapeAttr(formatted)}</text>`
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="${color}" stroke-width="1.25" stroke-dasharray="5,4" opacity="0.9"><title>${escapeAttr(label)} ${escapeAttr(formatted)}</title></line>` +
+          `<text x="${padL + plotW + 6}" y="${(y + 3.5).toFixed(1)}" fill="${color}" font-size="9.2" font-weight="600" font-family="ui-monospace, Menlo, monospace"><title>${escapeAttr(label)} ${escapeAttr(formatted)}</title>${escapeAttr(label)} ${escapeAttr(formatted)}</text>`
       );
     } else {
       const yText = isTopEdge ? padT + 12 : padT + plotH - 6;
       const arrow = val > yMax ? "↑" : "↓";
       extras.push(
-        `<text x="${padL + 6}" y="${yText}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace">${arrow} ${escapeAttr(label)} ${escapeAttr(formatted)}（超出视图）</text>`
+        `<text x="${padL + 6}" y="${yText}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace"><title>${escapeAttr(label)} ${escapeAttr(formatted)}</title>${arrow} ${escapeAttr(label)} ${escapeAttr(formatted)}（超出视图）</text>`
       );
     }
   };
@@ -162,8 +169,8 @@ export function renderPremiumSvg({
   if (Number.isFinite(pBarPast) && pBarPast >= yMin && pBarPast <= yMax) {
     const yp = yOf(pBarPast);
     const avgTag = pBarPastBoundOp
-      ? `均值${pBarPastBoundOp}${fmtPctShort(pBarPast)}`
-      : `${weightMode === "equal" ? "均" : "加权"}${fmtPctShort(pBarPast)}`;
+      ? `均值${formatOneSidedBoundPct(pBarPast, pBarPastBoundOp, nearSettlement ? 6 : 4)}`
+      : `${weightMode === "equal" ? "均" : "加权"}${fmtPctShort(pBarPast, null, nearSettlement)}`;
     avgLine =
       `<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${padL + plotW}" y2="${yp.toFixed(1)}" stroke="var(--amber)" stroke-width="1" stroke-dasharray="3,3" opacity="0.85" />` +
       `<text x="${padL + plotW + 6}" y="${(yp + 3.5).toFixed(1)}" fill="var(--warn)" font-size="9.2" font-family="ui-monospace, Menlo, monospace">${escapeAttr(avgTag)}</text>`;
@@ -178,11 +185,12 @@ export function renderPremiumSvg({
     const firstPt = valid[0];
     const lineD = `M ${pts.join(" L ")}`;
     const areaD = `${lineD} L ${xOf(lastPt.ts).toFixed(1)},${yZero.toFixed(1)} L ${xOf(firstPt.ts).toFixed(1)},${yZero.toFixed(1)} Z`;
+    const lastDotTitle = `最新采样 ${fmtPctShort(lastPt.p, null, nearSettlement)}`;
     if (isHyperliquid) {
       curveMarkup =
         `<path d="${lineD}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5,3" />` +
         `<circle cx="${xOf(firstPt.ts).toFixed(1)}" cy="${yOf(firstPt.p).toFixed(1)}" r="3.5" fill="var(--amber)" />` +
-        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />` +
+        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5"><title>${escapeAttr(lastDotTitle)}</title></circle>` +
         `<text x="${xOf(firstPt.ts) + 6}" y="${Math.max(padT + 11, yOf(firstPt.p) - 6).toFixed(1)}" fill="var(--amber-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">${escapeAttr(pBarPastBoundOp ? `保守${pBarPastBoundOp}` : "反推均值")}</text>` +
         `<text x="${Math.min(padL + plotW - 44, xOf(lastPt.ts) - 18)}" y="${Math.max(padT + 11, yOf(lastPt.p) - 7).toFixed(1)}" fill="var(--accent-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">当前</text>`;
     } else {
@@ -198,7 +206,7 @@ export function renderPremiumSvg({
         `<path d="${areaD}" fill="url(#${gradId})" />` +
         `<path d="${lineD}" fill="none" stroke="var(--accent)" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" />` +
         filledDots +
-        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="3.4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />`;
+        `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="3.4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5"><title>${escapeAttr(lastDotTitle)}</title></circle>`;
     }
   } else if (valid.length === 1) {
     const pt = valid[0];
