@@ -14,11 +14,74 @@ export const HL_SAMPLE_SEC = 5;
 export const HL_DEADZONE_EPS = 1e-9;
 export const HL_CAP_EPS = 0.004999;
 export const HL_CAP_PBAR = 0.0405;
+export const HL_DEADZONE_PBAR_LOW = HL_INTEREST_8H - CLAMP_BAND; // -0.0004 (-0.04%)
+export const HL_DEADZONE_PBAR_HIGH = HL_INTEREST_8H + CLAMP_BAND; // +0.0006 (+0.06%)
+
+export const DEFAULT_MAX_INTERIOR_GAP = 5;
+export const DEFAULT_MAX_FILL_RATIO = 0.1;
+export const DEFAULT_MIN_COVERAGE_RATIO = 0.8;
+export const DEFAULT_MAX_TRAILING_MISSING = 2;
+export const DEFAULT_CLOSE_GRACE_MS = 5000;
+
+export const STATUS_LABELS = {
+  normal: "正常",
+  approaching_pos: "逼近正满",
+  approaching_neg: "逼近负满",
+  cap_pos_pred: "按当前溢价预计正满",
+  cap_neg_pred: "按当前溢价预计负满",
+  cap_pos_zero_rem: "剩余溢价归零仍正满",
+  cap_neg_zero_rem: "剩余溢价归零仍负满",
+  awaiting_settlement: "采样完成，等待结算",
+  settled: "已结算",
+  insufficient: "数据不足",
+  expired: "已过期",
+};
 
 export function clamp(x, lo, hi) {
   if (x < lo) return lo;
   if (x > hi) return hi;
   return x;
+}
+
+/**
+ * Strictly parse a numeric value without coercing null, undefined, "", or booleans to 0.
+ */
+export function parseStrictFinite(v) {
+  if (v === null || v === undefined || typeof v === "boolean") return NaN;
+  if (typeof v === "string" && v.trim() === "") return NaN;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+export function isStrictFinite(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+/**
+ * Per-exchange weighting policy.
+ * Binance & Aster: 1h = equal-weight SMA, >1h = linear time-weighted (w_i = i).
+ * Hyperliquid: always 1h 5s equal-weight SMA.
+ * Bybit, OKX, Gate, Bitget: linear time-weighted (w_i = i) for all intervals.
+ */
+export function getWeightMode(exchangeId, intervalHours) {
+  const id = String(exchangeId || "").toLowerCase();
+  if (id === "hyperliquid") return "equal";
+  if ((id === "binance" || id === "aster") && isStrictFinite(intervalHours) && intervalHours <= 1 + 1e-9) {
+    return "equal";
+  }
+  return "linear";
+}
+
+export function computeWeightTotals(M, weightMode = "linear") {
+  const count = Math.max(1, Math.round(M));
+  if (weightMode === "equal") {
+    return count;
+  }
+  return (count * (count + 1)) / 2;
+}
+
+export function weightOfSlot(index1Based, weightMode = "linear") {
+  return weightMode === "equal" ? 1 : index1Based;
 }
 
 /**
@@ -33,7 +96,17 @@ export function computeFundingFromPbar(
   fMax = 0.02,
   band = CLAMP_BAND
 ) {
-  if (!Number.isFinite(pBar) || !Number.isFinite(intervalHours) || intervalHours <= 0) {
+  if (
+    !isStrictFinite(pBar) ||
+    !isStrictFinite(intervalHours) ||
+    intervalHours <= 0 ||
+    !isStrictFinite(interest8h) ||
+    !isStrictFinite(fMin) ||
+    !isStrictFinite(fMax) ||
+    fMin > fMax ||
+    !isStrictFinite(band) ||
+    band < 0
+  ) {
     return null;
   }
   const scale = intervalHours / 8;
@@ -46,7 +119,7 @@ export function computeFundingFromPbar(
  * Regular case (F_max > I_8h*(N/8) > F_min):
  *   P_bar_upper* = F_max * (8 / N) + d
  *   P_bar_lower* = F_min * (8 / N) - d
- * Degenerate boundary cases handled safely without division by zero.
+ * Handles exact plateau equality and degenerate boundary cases without division by zero.
  */
 export function computeCriticalPbars(
   intervalHours,
@@ -55,7 +128,16 @@ export function computeCriticalPbars(
   fMax = 0.02,
   band = CLAMP_BAND
 ) {
-  if (!Number.isFinite(intervalHours) || intervalHours <= 0) {
+  if (
+    !isStrictFinite(intervalHours) ||
+    intervalHours <= 0 ||
+    !isStrictFinite(interest8h) ||
+    !isStrictFinite(fMin) ||
+    !isStrictFinite(fMax) ||
+    fMin > fMax ||
+    !isStrictFinite(band) ||
+    band < 0
+  ) {
     return {
       pBarUpper: null,
       pBarLower: null,
@@ -65,23 +147,27 @@ export function computeCriticalPbars(
   }
   const invScale = 8 / intervalHours;
   const baseScaled = interest8h * (intervalHours / 8);
+  const eps = 1e-15;
 
   let pBarUpper;
   let upperDegenerate = false;
-  if (fMax > baseScaled) {
-    // Wait: if fMax*invScale falls strictly inside [I_8h, I_8h + band], exact clamp plateau starts at I_8h - band.
-    // Standard exchange caps always satisfy fMax*invScale >= I_8h + band or normal formula F_max*(8/N)+d.
+  if (fMax > baseScaled + eps) {
     pBarUpper = fMax * invScale + band;
+  } else if (Math.abs(fMax - baseScaled) <= eps) {
+    upperDegenerate = true;
+    pBarUpper = interest8h - band;
   } else {
     upperDegenerate = true;
-    // F(I_8h) >= F_max; keeping below cap requires P_bar < F_max*(8/N) - d (when below deadzone).
     pBarUpper = fMax * invScale - band;
   }
 
   let pBarLower;
   let lowerDegenerate = false;
-  if (fMin < baseScaled) {
+  if (fMin < baseScaled - eps) {
     pBarLower = fMin * invScale - band;
+  } else if (Math.abs(fMin - baseScaled) <= eps) {
+    lowerDegenerate = true;
+    pBarLower = interest8h + band;
   } else {
     lowerDegenerate = true;
     pBarLower = fMin * invScale + band;
@@ -91,167 +177,636 @@ export function computeCriticalPbars(
 }
 
 /**
- * Solve required remaining-period average premium to hit target P_bar.
- * Returns null if W_rem <= 0 (locked).
+ * Solve required remaining-period weighted average premium to hit target P_bar.
+ * Returns null if W_rem <= 0 or inputs are invalid.
  */
 export function solveRequiredRemainingPremium(wTot, sPast, wRem, pBarTarget) {
-  if (!Number.isFinite(wRem) || wRem <= 0 || !Number.isFinite(pBarTarget)) {
+  if (
+    !isStrictFinite(wTot) ||
+    wTot <= 0 ||
+    !isStrictFinite(sPast) ||
+    !isStrictFinite(wRem) ||
+    wRem <= 0 ||
+    !isStrictFinite(pBarTarget)
+  ) {
     return null;
   }
   return (wTot * pBarTarget - sPast) / wRem;
 }
 
-/**
- * Build linear time-weighted TWAP state from minute samples ordered ascending.
- * samples: array of { ts, p } aligned inside [tStartMs, tStartMs + intervalHours * 3600_000).
- * If gaps exist between first observed minute and k, missing slots are forward-filled
- * so i = 1..k stays contiguous (recording filledCount for transparency).
- */
-export function computeLinearTwapState(samples, intervalHours, tStartMs = null) {
-  const M = Math.max(1, Math.round(intervalHours * 60));
-  const wTot = (M * (M + 1)) / 2;
-
-  if (!Array.isArray(samples) || samples.length === 0) {
-    return {
-      M,
-      k: 0,
-      wTot,
-      wPast: 0,
-      wRem: wTot,
-      sPast: 0,
-      pBarPast: null,
-      series: [],
-      observedCount: 0,
-      filledCount: 0,
-    };
+function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastCount, slotDurationMs }) {
+  const missingPastCount = Math.max(0, Math.min(M, expectedPastCount));
+  let wMissing = 0;
+  for (let i = 1; i <= missingPastCount; i++) {
+    wMissing += weightOfSlot(i, weightMode);
   }
-
-  const ordered = samples
-    .filter((s) => s && Number.isFinite(s.p) && Number.isFinite(s.ts))
-    .slice()
-    .sort((a, b) => a.ts - b.ts);
-
-  if (ordered.length === 0) {
-    return {
-      M,
-      k: 0,
-      wTot,
-      wPast: 0,
-      wRem: wTot,
-      sPast: 0,
-      pBarPast: null,
-      series: [],
-      observedCount: 0,
-      filledCount: 0,
-    };
-  }
-
-  const baseTs = Number.isFinite(tStartMs) ? tStartMs : ordered[0].ts;
-  const byMinute = new Map();
-  for (const s of ordered) {
-    const idx = Math.round((s.ts - baseTs) / 60000) + 1;
-    if (idx >= 1 && idx <= M) {
-      byMinute.set(idx, { ts: baseTs + (idx - 1) * 60000, p: s.p, filled: false });
+  const wRem = Math.max(0, wTot - wMissing);
+  const slots = [];
+  if (isStrictFinite(tStartMs)) {
+    for (let i = 1; i <= M; i++) {
+      slots.push({
+        i,
+        ts: tStartMs + (i - 1) * slotDurationMs,
+        p: null,
+        status: i <= missingPastCount ? "missing" : "future",
+        filled: false,
+      });
     }
   }
-
-  const keys = Array.from(byMinute.keys()).sort((a, b) => a - b);
-  if (keys.length === 0) {
-    // Fallback if caller passed synthetic candles without aligned tStartMs
-    const limited = ordered.slice(-M);
-    const k = limited.length;
-    let sPast = 0;
-    const series = [];
-    for (let i = 0; i < k; i++) {
-      const w = i + 1;
-      sPast += w * limited[i].p;
-      series.push({ i: w, ts: limited[i].ts, p: limited[i].p, filled: false });
-    }
-    const wPast = (k * (k + 1)) / 2;
-    return {
-      M,
-      k,
-      wTot,
-      wPast,
-      wRem: Math.max(0, wTot - wPast),
-      sPast,
-      pBarPast: wPast > 0 ? sPast / wPast : null,
-      series,
-      observedCount: k,
-      filledCount: 0,
-    };
-  }
-
-  const maxIdx = Math.min(M, keys[keys.length - 1]);
-  const firstKnownP = byMinute.get(keys[0]).p;
-  let lastP = firstKnownP;
-  let sPast = 0;
-  let filledCount = 0;
-  const series = [];
-
-  for (let i = 1; i <= maxIdx; i++) {
-    const entry = byMinute.get(i);
-    if (entry) {
-      lastP = entry.p;
-      series.push({ i, ts: entry.ts, p: lastP, filled: false });
-    } else {
-      filledCount += 1;
-      series.push({ i, ts: baseTs + (i - 1) * 60000, p: lastP, filled: true });
-    }
-    sPast += i * lastP;
-  }
-
-  const k = maxIdx;
-  const wPast = (k * (k + 1)) / 2;
-  const wRem = Math.max(0, wTot - wPast);
-  const pBarPast = wPast > 0 ? sPast / wPast : null;
-
   return {
+    weightMode,
     M,
-    k,
+    k: 0,
     wTot,
-    wPast,
+    wPast: 0,
+    wMissing,
     wRem,
-    sPast,
-    pBarPast,
-    series,
-    observedCount: keys.length,
-    filledCount,
+    sPast: 0,
+    pBarPast: null,
+    series: [],
+    slots,
+    observedCount: 0,
+    filledCount: 0,
+    missingCount: missingPastCount,
+    leadingMissingCount: missingPastCount,
+    trailingMissingCount: 0,
+    interiorMissingCount: 0,
+    maxConsecutiveGap: missingPastCount,
+    duplicateCount: 0,
+    provisionalCount: 0,
+    expectedPastCount: missingPastCount,
+    coverageRatio: missingPastCount === 0 ? 1 : 0,
+    latestSampleTs: null,
+    latestClosedTs: null,
+    provisionalPremium: null,
+    provisionalTs: null,
+    isSamplingComplete: false,
+    dataSufficient: missingPastCount === 0,
+    dataDegraded: false,
+    sampleCountIsEstimated: false,
+    pauseReason: missingPastCount > 0 ? "本周期无有效已完成采样" : null,
+    tStartMs: isStrictFinite(tStartMs) ? tStartMs : null,
+    tEndMs: isStrictFinite(tEndMs) ? tEndMs : null,
   };
 }
 
 /**
+ * Build a slot-aware weighted premium state supporting both "linear" (w_i = i)
+ * and "equal" (w_i = 1) weighting models.
+ *
+ * Strictly separates:
+ * - observed: closed historical sample present in slot
+ * - filled: small interior gap forward-filled strictly between two observed slots
+ * - missing: elapsed past slot with no valid closed sample (never backfilled, never treated as future)
+ * - provisional: currently forming bar (never counted in sPast/wPast; usable only as pNow)
+ * - future: slot whose close time has not yet passed
+ */
+export function computeWeightedPremiumState(samples, intervalHours, options = {}) {
+  const {
+    tStartMs = null,
+    weightMode = "linear",
+    nowMs = null,
+    slotDurationMs = 60000,
+    windowMode = "start_inclusive", // "start_inclusive" ([start, end)) | "end_inclusive" ((start, end])
+    allowInteriorFill = true,
+    maxInteriorGap = DEFAULT_MAX_INTERIOR_GAP,
+    maxFillRatio = DEFAULT_MAX_FILL_RATIO,
+    minCoverageRatio = DEFAULT_MIN_COVERAGE_RATIO,
+    maxTrailingMissing = DEFAULT_MAX_TRAILING_MISSING,
+    closeGraceMs = DEFAULT_CLOSE_GRACE_MS,
+    provisionalSamples = null,
+  } = options || {};
+
+  if (!isStrictFinite(intervalHours) || intervalHours <= 0 || !isStrictFinite(slotDurationMs) || slotDurationMs <= 0) {
+    return {
+      weightMode,
+      M: 0,
+      k: 0,
+      wTot: 0,
+      wPast: 0,
+      wMissing: 0,
+      wRem: 0,
+      sPast: 0,
+      pBarPast: null,
+      series: [],
+      slots: [],
+      observedCount: 0,
+      filledCount: 0,
+      missingCount: 0,
+      leadingMissingCount: 0,
+      trailingMissingCount: 0,
+      interiorMissingCount: 0,
+      maxConsecutiveGap: 0,
+      duplicateCount: 0,
+      provisionalCount: 0,
+      expectedPastCount: 0,
+      coverageRatio: 0,
+      latestSampleTs: null,
+      latestClosedTs: null,
+      provisionalPremium: null,
+      provisionalTs: null,
+      isSamplingComplete: false,
+      dataSufficient: false,
+      dataDegraded: false,
+      sampleCountIsEstimated: false,
+      pauseReason: "结算周期参数无效",
+      tStartMs: null,
+      tEndMs: null,
+    };
+  }
+
+  const mode = weightMode === "equal" ? "equal" : "linear";
+  const periodMs = Math.round(intervalHours * 3600000);
+  const M = Math.max(1, Math.round(periodMs / slotDurationMs));
+  const wTot = computeWeightTotals(M, mode);
+
+  const normalizedInput = Array.isArray(samples) ? samples : [];
+  const validRaw = [];
+  for (const s of normalizedInput) {
+    if (!s || typeof s !== "object") continue;
+    const ts = parseStrictFinite(s.ts);
+    const p = parseStrictFinite(s.p);
+    if (!Number.isFinite(ts) || !Number.isFinite(p)) continue;
+    const closeTimeMs = parseStrictFinite(s.closeTimeMs);
+    validRaw.push({
+      ts,
+      p,
+      closeTimeMs: Number.isFinite(closeTimeMs) ? closeTimeMs : null,
+      confirmed: s.confirmed === undefined ? null : Boolean(s.confirmed),
+    });
+  }
+  validRaw.sort((a, b) => a.ts - b.ts);
+
+  // Track explicitly supplied provisional samples as well.
+  let provisionalPremium = null;
+  let provisionalTs = null;
+  let provisionalCount = 0;
+  if (Array.isArray(provisionalSamples)) {
+    for (const s of provisionalSamples) {
+      if (!s || typeof s !== "object") continue;
+      const ts = parseStrictFinite(s.ts);
+      const p = parseStrictFinite(s.p);
+      if (!Number.isFinite(ts) || !Number.isFinite(p)) continue;
+      provisionalCount += 1;
+      if (provisionalTs === null || ts >= provisionalTs) {
+        provisionalTs = ts;
+        provisionalPremium = p;
+      }
+    }
+  }
+
+  const baseTs = isStrictFinite(tStartMs)
+    ? tStartMs
+    : validRaw.length > 0
+      ? validRaw[0].ts
+      : null;
+  const endTs = baseTs !== null ? baseTs + M * slotDurationMs : null;
+
+  // Determine how many slots have elapsed and closed according to nowMs (if provided).
+  let expectedPastCount = 0;
+  if (baseTs !== null && isStrictFinite(nowMs)) {
+    const elapsedMs = nowMs - baseTs;
+    if (elapsedMs < 0) {
+      expectedPastCount = 0;
+    } else if (elapsedMs >= M * slotDurationMs) {
+      expectedPastCount = M;
+    } else {
+      // Slot i closes at baseTs + i * slotDurationMs.
+      // Only treat a slot as expected-closed after closeGraceMs past its close boundary.
+      expectedPastCount = Math.min(
+        M,
+        Math.max(0, Math.floor((elapsedMs - closeGraceMs) / slotDurationMs))
+      );
+    }
+  }
+
+  if (validRaw.length === 0) {
+    // If caller did not pass nowMs, treat empty input as 0/M missing when caller expects data.
+    const exp = isStrictFinite(nowMs) ? expectedPastCount : M;
+    const st = emptyPeriodState({
+      M,
+      wTot,
+      weightMode: mode,
+      tStartMs: baseTs,
+      tEndMs: endTs,
+      expectedPastCount: exp,
+      slotDurationMs,
+    });
+    st.provisionalCount = provisionalCount;
+    st.provisionalPremium = provisionalPremium;
+    st.provisionalTs = provisionalTs;
+    return st;
+  }
+
+  // Deduplicate into minute/slot buckets keeping the latest raw timestamp inside each slot.
+  const bySlot = new Map();
+  let duplicateCount = 0;
+  const inWindowProvisional = [];
+
+  for (const s of validRaw) {
+    // Determine canonical slot index (1..M) based on windowMode.
+    const flooredOffset = Math.floor((s.ts - baseTs) / slotDurationMs);
+    let idx;
+    if (windowMode === "end_inclusive") {
+      // Gate: start < ts <= end, slot i corresponds to ts in (start + (i-1)*dt, start + i*dt]
+      const rel = s.ts - baseTs;
+      if (rel <= 0 || rel > M * slotDurationMs) continue;
+      idx = Math.ceil(rel / slotDurationMs);
+    } else {
+      // Standard: start <= ts < end, slot i corresponds to ts in [start + (i-1)*dt, start + i*dt)
+      if (s.ts < baseTs || s.ts >= endTs) continue;
+      idx = flooredOffset + 1;
+    }
+    if (idx < 1 || idx > M) continue;
+
+    const slotOpenTs = baseTs + (windowMode === "end_inclusive" ? idx * slotDurationMs : (idx - 1) * slotDurationMs);
+    const slotCloseTs = baseTs + idx * slotDurationMs;
+
+    // Decide whether this sample is strictly closed or still provisional/unclosed.
+    let isClosed = true;
+    if (s.confirmed === false) {
+      isClosed = false;
+    } else if (isStrictFinite(nowMs)) {
+      if (s.closeTimeMs !== null) {
+        isClosed = s.closeTimeMs <= nowMs;
+      } else {
+        isClosed = slotCloseTs <= nowMs;
+      }
+    }
+
+    if (!isClosed) {
+      inWindowProvisional.push({ idx, ts: s.ts, slotTs: slotOpenTs, p: s.p });
+      continue;
+    }
+
+    const prev = bySlot.get(idx);
+    if (prev) {
+      duplicateCount += 1;
+      if (s.ts >= prev.rawTs) {
+        bySlot.set(idx, { ts: slotOpenTs, rawTs: s.ts, p: s.p, filled: false });
+      }
+    } else {
+      bySlot.set(idx, { ts: slotOpenTs, rawTs: s.ts, p: s.p, filled: false });
+    }
+  }
+
+  for (const ps of inWindowProvisional) {
+    provisionalCount += 1;
+    if (provisionalTs === null || ps.ts >= provisionalTs) {
+      provisionalTs = ps.ts;
+      provisionalPremium = ps.p;
+    }
+  }
+
+  const closedKeys = Array.from(bySlot.keys()).sort((a, b) => a - b);
+  if (closedKeys.length === 0) {
+    const exp = isStrictFinite(nowMs) ? expectedPastCount : M;
+    const st = emptyPeriodState({
+      M,
+      wTot,
+      weightMode: mode,
+      tStartMs: baseTs,
+      tEndMs: endTs,
+      expectedPastCount: exp,
+      slotDurationMs,
+    });
+    st.duplicateCount = duplicateCount;
+    st.provisionalCount = provisionalCount;
+    st.provisionalPremium = provisionalPremium;
+    st.provisionalTs = provisionalTs;
+    st.latestSampleTs = provisionalTs;
+    if (exp === 0) {
+      st.pauseReason = null;
+      st.dataSufficient = true;
+    }
+    return st;
+  }
+
+  const firstObsIdx = closedKeys[0];
+  const lastObsIdx = closedKeys[closedKeys.length - 1];
+  const pastHorizon = isStrictFinite(nowMs) ? Math.max(expectedPastCount, lastObsIdx) : lastObsIdx;
+  const clampedHorizon = Math.min(M, pastHorizon);
+
+  // Measure leading, trailing, and interior gaps up to clampedHorizon.
+  const leadingMissingCount = Math.max(0, firstObsIdx - 1);
+  const trailingMissingCount = Math.max(0, clampedHorizon - lastObsIdx);
+
+  // Identify interior missing runs strictly between firstObsIdx and lastObsIdx.
+  const fillableIndices = new Set();
+  const unfilledInteriorIndices = new Set();
+  let interiorMissingRaw = 0;
+  let maxConsecutiveGap = leadingMissingCount;
+  if (trailingMissingCount > maxConsecutiveGap) maxConsecutiveGap = trailingMissingCount;
+
+  let runStart = null;
+  for (let i = firstObsIdx; i <= lastObsIdx; i++) {
+    if (!bySlot.has(i)) {
+      if (runStart === null) runStart = i;
+    } else if (runStart !== null) {
+      const runLen = i - runStart;
+      interiorMissingRaw += runLen;
+      if (runLen > maxConsecutiveGap) maxConsecutiveGap = runLen;
+      if (allowInteriorFill && runLen <= maxInteriorGap) {
+        for (let g = runStart; g < i; g++) fillableIndices.add(g);
+      } else {
+        for (let g = runStart; g < i; g++) unfilledInteriorIndices.add(g);
+      }
+      runStart = null;
+    }
+  }
+
+  const maxAllowedFill = Math.max(1, Math.floor(clampedHorizon * maxFillRatio));
+  if (fillableIndices.size > maxAllowedFill) {
+    for (const idx of fillableIndices) unfilledInteriorIndices.add(idx);
+    fillableIndices.clear();
+  }
+
+  let wPast = 0;
+  let wMissing = 0;
+  let wRem = 0;
+  let sPast = 0;
+  let filledCount = 0;
+  let missingCount = 0;
+  let lastKnownP = null;
+  let latestClosedTs = null;
+  const series = [];
+  const slots = [];
+
+  for (let i = 1; i <= M; i++) {
+    const slotTs = baseTs + (windowMode === "end_inclusive" ? i * slotDurationMs : (i - 1) * slotDurationMs);
+    const w = weightOfSlot(i, mode);
+    const obs = bySlot.get(i);
+
+    if (obs) {
+      lastKnownP = obs.p;
+      latestClosedTs = obs.rawTs;
+      wPast += w;
+      sPast += w * obs.p;
+      const point = { i, ts: obs.ts, rawTs: obs.rawTs, p: obs.p, filled: false, status: "observed" };
+      series.push(point);
+      slots.push(point);
+    } else if (fillableIndices.has(i) && lastKnownP !== null) {
+      filledCount += 1;
+      wPast += w;
+      sPast += w * lastKnownP;
+      const point = { i, ts: slotTs, rawTs: null, p: lastKnownP, filled: true, status: "filled" };
+      series.push(point);
+      slots.push(point);
+    } else if (i <= clampedHorizon) {
+      missingCount += 1;
+      wMissing += w;
+      slots.push({ i, ts: slotTs, rawTs: null, p: null, filled: false, status: "missing" });
+    } else {
+      const hasProv = inWindowProvisional.some((ps) => ps.idx === i);
+      wRem += w;
+      slots.push({
+        i,
+        ts: slotTs,
+        rawTs: null,
+        p: null,
+        filled: false,
+        status: hasProv ? "provisional" : "future",
+      });
+    }
+  }
+
+  const observedCount = closedKeys.length;
+  const coverageRatio = clampedHorizon > 0 ? observedCount / clampedHorizon : 1;
+  const interiorMissingCount = unfilledInteriorIndices.size;
+  const pBarPast = wPast > 0 ? sPast / wPast : null;
+  const isSamplingComplete =
+    wRem === 0 &&
+    missingCount === 0 &&
+    clampedHorizon === M &&
+    (!isStrictFinite(nowMs) || nowMs >= endTs - closeGraceMs);
+
+  let dataSufficient = true;
+  let dataDegraded = false;
+  let pauseReason = null;
+
+  if (missingCount > 0) {
+    dataDegraded = true;
+    const largeInteriorGap = interiorMissingCount > 0;
+    const tooLowCoverage = coverageRatio < minCoverageRatio;
+    const hasLeadingMissing = leadingMissingCount > 0;
+    const tooManyTrailing = trailingMissingCount > maxTrailingMissing;
+    if (tooLowCoverage || largeInteriorGap || hasLeadingMissing || tooManyTrailing) {
+      dataSufficient = false;
+      const reasons = [];
+      if (tooLowCoverage) {
+        reasons.push(`覆盖率仅 ${(coverageRatio * 100).toFixed(1)}% (< ${(minCoverageRatio * 100).toFixed(0)}%)`);
+      }
+      if (hasLeadingMissing) reasons.push(`周期开头缺失 ${leadingMissingCount} 分钟（禁止向前回填）`);
+      if (largeInteriorGap) reasons.push(`内部连续/累计缺口过大（${interiorMissingCount} 分钟未填充）`);
+      if (tooManyTrailing) reasons.push(`末尾已过时段缺失 ${trailingMissingCount} 分钟`);
+      pauseReason = reasons.join("；");
+    } else {
+      pauseReason = `末尾暂缺 ${trailingMissingCount} 分钟已收盘数据（不计入未来权重）`;
+    }
+  } else if (filledCount > 0) {
+    dataDegraded = true;
+  }
+
+  const latestSampleTs =
+    provisionalTs !== null && (latestClosedTs === null || provisionalTs > latestClosedTs)
+      ? provisionalTs
+      : latestClosedTs;
+
+  return {
+    weightMode: mode,
+    M,
+    k: observedCount + filledCount,
+    wTot,
+    wPast,
+    wMissing,
+    wRem,
+    sPast,
+    pBarPast,
+    series,
+    slots,
+    observedCount,
+    filledCount,
+    missingCount,
+    leadingMissingCount,
+    trailingMissingCount,
+    interiorMissingCount,
+    maxConsecutiveGap,
+    duplicateCount,
+    provisionalCount,
+    expectedPastCount: clampedHorizon,
+    coverageRatio,
+    latestSampleTs,
+    latestClosedTs,
+    provisionalPremium,
+    provisionalTs,
+    isSamplingComplete,
+    dataSufficient,
+    dataDegraded,
+    sampleCountIsEstimated: false,
+    pauseReason,
+    tStartMs: baseTs,
+    tEndMs: endTs,
+  };
+}
+
+/**
+ * Backward-compatible wrapper for linear time-weighted TWAP state (w_i = i).
+ */
+export function computeLinearTwapState(samples, intervalHours, tStartMs = null, options = {}) {
+  return computeWeightedPremiumState(samples, intervalHours, {
+    ...options,
+    tStartMs,
+    weightMode: "linear",
+  });
+}
+
+/**
+ * Equal-weight SMA state (w_i = 1).
+ */
+export function computeEqualWeightState(samples, intervalHours, tStartMs = null, options = {}) {
+  return computeWeightedPremiumState(samples, intervalHours, {
+    ...options,
+    tStartMs,
+    weightMode: "equal",
+  });
+}
+
+/**
  * Hyperliquid equal-weight SMA reverse-solve state (N=1h, M=720, 5s sampling, cap ±0.5%/h).
+ * Explicitly reports uncertainty interval in deadzone and one-sided conservative bounds when capped.
  */
 export function computeHyperliquidState(liveFunding, livePremium, nowMs) {
-  const tStartMs = Math.floor(nowMs / 3600000) * 3600000;
+  const f = parseStrictFinite(liveFunding);
+  const prem = parseStrictFinite(livePremium);
+  const safeNow = parseStrictFinite(nowMs);
+  if (!Number.isFinite(safeNow)) {
+    return {
+      weightMode: "equal",
+      intervalHours: HL_INTERVAL_HOURS,
+      interest8h: HL_INTEREST_8H,
+      fMin: HL_FLOOR,
+      fMax: HL_CAP,
+      tStartMs: null,
+      tEndMs: null,
+      elapsedSec: 0,
+      M: HL_SAMPLES,
+      k: 0,
+      estimatedSamples: 0,
+      observedCount: null,
+      filledCount: 0,
+      missingCount: 0,
+      wTot: HL_SAMPLES,
+      wPast: 0,
+      wMissing: 0,
+      wRem: HL_SAMPLES,
+      sPast: 0,
+      pBarPast: null,
+      pBarPastLow: null,
+      pBarPastHigh: null,
+      pBarPastBoundOp: null,
+      pNow: NaN,
+      isCapped: false,
+      isDeadzone: false,
+      dataSufficient: false,
+      sampleCountIsEstimated: true,
+      pauseReason: "时间戳无效",
+      series: [],
+    };
+  }
+
+  const tStartMs = Math.floor(safeNow / 3600000) * 3600000;
   const tEndMs = tStartMs + 3600000;
-  const elapsedSec = clamp((nowMs - tStartMs) / 1000, 0, 3600);
+  const elapsedSec = clamp((safeNow - tStartMs) / 1000, 0, 3600);
   const M = HL_SAMPLES;
   const k = Math.min(M, Math.max(0, Math.floor(elapsedSec / HL_SAMPLE_SEC)));
   const wTot = M;
   const wPast = k;
   const wRem = Math.max(0, M - k);
 
+  if (!Number.isFinite(f)) {
+    return {
+      weightMode: "equal",
+      intervalHours: HL_INTERVAL_HOURS,
+      interest8h: HL_INTEREST_8H,
+      fMin: HL_FLOOR,
+      fMax: HL_CAP,
+      tStartMs,
+      tEndMs,
+      elapsedSec,
+      M,
+      k,
+      estimatedSamples: k,
+      observedCount: null,
+      filledCount: 0,
+      missingCount: 0,
+      wTot,
+      wPast,
+      wMissing: 0,
+      wRem,
+      sPast: 0,
+      pBarPast: null,
+      pBarPastLow: null,
+      pBarPastHigh: null,
+      pBarPastBoundOp: null,
+      pNow: prem,
+      isCapped: false,
+      isDeadzone: false,
+      dataSufficient: false,
+      sampleCountIsEstimated: true,
+      pauseReason: "Hyperliquid funding 字段缺失或无效",
+      series: [],
+    };
+  }
+
   let isCapped = false;
   let isDeadzone = false;
   let pBarPast = null;
+  let pBarPastLow = null;
+  let pBarPastHigh = null;
+  let pBarPastBoundOp = null; // ">=" when pos-capped, "<=" when neg-capped
 
-  if (Math.abs(liveFunding) >= HL_CAP_EPS) {
+  if (Math.abs(f) >= HL_CAP_EPS) {
     isCapped = true;
-    pBarPast = liveFunding > 0 ? HL_CAP_PBAR : -HL_CAP_PBAR;
-  } else if (Math.abs(liveFunding - HL_BASE_1H) <= HL_DEADZONE_EPS) {
+    if (f > 0) {
+      pBarPast = HL_CAP_PBAR;
+      pBarPastLow = HL_CAP_PBAR;
+      pBarPastHigh = Infinity;
+      pBarPastBoundOp = ">=";
+    } else {
+      pBarPast = -HL_CAP_PBAR;
+      pBarPastLow = -Infinity;
+      pBarPastHigh = -HL_CAP_PBAR;
+      pBarPastBoundOp = "<=";
+    }
+  } else if (Math.abs(f - HL_BASE_1H) <= HL_DEADZONE_EPS) {
     isDeadzone = true;
     pBarPast = HL_INTEREST_8H;
-  } else if (liveFunding > HL_BASE_1H) {
-    pBarPast = 8 * liveFunding + CLAMP_BAND;
+    pBarPastLow = HL_DEADZONE_PBAR_LOW;
+    pBarPastHigh = HL_DEADZONE_PBAR_HIGH;
+  } else if (f > HL_BASE_1H) {
+    pBarPast = 8 * f + CLAMP_BAND;
+    pBarPastLow = pBarPast;
+    pBarPastHigh = pBarPast;
   } else {
-    pBarPast = 8 * liveFunding - CLAMP_BAND;
+    pBarPast = 8 * f - CLAMP_BAND;
+    pBarPastLow = pBarPast;
+    pBarPastHigh = pBarPast;
   }
 
   const sPast = k > 0 ? k * pBarPast : 0;
+  const sPastLow = k > 0 && Number.isFinite(pBarPastLow) ? k * pBarPastLow : null;
+  const sPastHigh = k > 0 && Number.isFinite(pBarPastHigh) ? k * pBarPastHigh : null;
+
+  const series = [];
+  if (k > 0 && Number.isFinite(pBarPast)) {
+    series.push({ i: 1, ts: tStartMs, p: pBarPast, filled: false, status: "estimated" });
+  }
+  if (Number.isFinite(prem)) {
+    series.push({ i: Math.max(1, k), ts: Math.min(tEndMs, safeNow), p: prem, filled: false, status: "provisional" });
+  }
 
   return {
+    weightMode: "equal",
     intervalHours: HL_INTERVAL_HOURS,
     interest8h: HL_INTEREST_8H,
     fMin: HL_FLOOR,
@@ -261,121 +816,464 @@ export function computeHyperliquidState(liveFunding, livePremium, nowMs) {
     elapsedSec,
     M,
     k,
+    estimatedSamples: k,
+    observedCount: null, // Never misreport estimated slots as real collected sample count
+    filledCount: 0,
+    missingCount: 0,
     wTot,
     wPast,
+    wMissing: 0,
     wRem,
     sPast,
+    sPastLow,
+    sPastHigh,
     pBarPast: k > 0 ? pBarPast : null,
+    pBarPastLow: k > 0 ? pBarPastLow : null,
+    pBarPastHigh: k > 0 ? pBarPastHigh : null,
+    pBarPastBoundOp: k > 0 ? pBarPastBoundOp : null,
     pBarEstimate: pBarPast,
-    pNow: livePremium,
+    pNow: prem,
     isCapped,
     isDeadzone,
-    series: [
-      { i: 1, ts: tStartMs, p: pBarPast, filled: false },
-      { i: Math.max(1, k), ts: Math.min(tEndMs, nowMs), p: livePremium, filled: false },
-    ],
+    dataSufficient: Number.isFinite(f) && (wRem === 0 || Number.isFinite(prem)),
+    dataDegraded: isDeadzone || isCapped,
+    isSamplingComplete: false, // HL ctx.funding alone cannot confirm official settlement completion
+    sampleCountIsEstimated: true,
+    latestSampleTs: safeNow,
+    coverageRatio: null,
+    pauseReason: !Number.isFinite(prem) && wRem > 0 ? "Hyperliquid premium 字段缺失或无效" : null,
+    series,
   };
 }
 
 /**
- * Evaluate predicted funding rate, status badge, critical remaining premiums, and hints.
+ * Evaluate predicted funding rate, mathematically grounded status badge,
+ * critical remaining premiums, uncertainty intervals (HL), and actionable hints.
  */
 export function evaluateMarketPrediction(input) {
   const {
+    weightMode = "linear",
     intervalHours,
     interest8h = DEFAULT_INTEREST_8H,
     fMin,
     fMax,
     wTot,
     wPast,
+    wMissing = 0,
     wRem,
     sPast,
+    sPastLow = null,
+    sPastHigh = null,
+    pBarPastLow = null,
+    pBarPastHigh = null,
+    pBarPastBoundOp = null,
     k,
     M,
     pBarPast,
     pNow,
     assumedRemainingPremium = null,
     band = CLAMP_BAND,
-  } = input;
+    dataSufficient = true,
+    dataDegraded = false,
+    isSamplingComplete = false,
+    isSettled = false,
+    settledFundingRate = null,
+    isExpired = false,
+    isProxy = false,
+    isHyperliquid = false,
+    hlCapped = false,
+    hlDeadzone = false,
+    missingCount = 0,
+    pauseReason = null,
+  } = input || {};
 
-  const isSimulated = assumedRemainingPremium !== null && Number.isFinite(assumedRemainingPremium);
-  const usedRemaining = isSimulated ? assumedRemainingPremium : pNow;
-  const isLocked = wRem <= 0;
+  const isSimulated = assumedRemainingPremium !== null && isStrictFinite(assumedRemainingPremium);
+  const parsedPNow = parseStrictFinite(pNow);
+  const usedRemaining = isSimulated ? assumedRemainingPremium : parsedPNow;
+  const effectiveWTot = isStrictFinite(wTot) && wTot > 0 ? wTot : 0;
+  const effectiveWRem = isStrictFinite(wRem) && wRem >= 0 ? wRem : 0;
+  const effectiveWPast = isStrictFinite(wPast) && wPast >= 0 ? wPast : 0;
+  const effectiveWMissing = isStrictFinite(wMissing) && wMissing >= 0 ? wMissing : 0;
+  const wRemPct = effectiveWTot > 0 ? (effectiveWRem / effectiveWTot) * 100 : 0;
 
-  const pBarPred =
-    wTot > 0 ? (sPast + wRem * (Number.isFinite(usedRemaining) ? usedRemaining : 0)) / wTot : pNow;
-  const fPred = computeFundingFromPbar(pBarPred, intervalHours, interest8h, fMin, fMax, band);
+  const validParams =
+    isStrictFinite(intervalHours) &&
+    intervalHours > 0 &&
+    isStrictFinite(interest8h) &&
+    isStrictFinite(fMin) &&
+    isStrictFinite(fMax) &&
+    fMin <= fMax &&
+    isStrictFinite(band) &&
+    band >= 0 &&
+    effectiveWTot > 0;
 
-  const { pBarUpper, pBarLower, upperDegenerate, lowerDegenerate } = computeCriticalPbars(
-    intervalHours,
-    interest8h,
-    fMin,
-    fMax,
-    band
-  );
+  const { pBarUpper, pBarLower, upperDegenerate, lowerDegenerate } = validParams
+    ? computeCriticalPbars(intervalHours, interest8h, fMin, fMax, band)
+    : { pBarUpper: null, pBarLower: null, upperDegenerate: true, lowerDegenerate: true };
 
-  const pCap = solveRequiredRemainingPremium(wTot, sPast, wRem, pBarUpper);
-  const pFloor = solveRequiredRemainingPremium(wTot, sPast, wRem, pBarLower);
-
-  const eps = 1e-9;
-  let statusCode = "normal";
-  let statusLabel = "正常";
-  if (fPred !== null) {
-    if (fPred >= fMax - eps) {
-      statusCode = "cap_pos";
-      statusLabel = isLocked ? "已锁定·正满" : "预计正满";
-    } else if (fPred <= fMin + eps) {
-      statusCode = "cap_neg";
-      statusLabel = isLocked ? "已锁定·负满" : "预计负满";
-    } else if ((fMax > 0 && fPred / fMax >= 0.8) || (fMin < 0 && fPred / fMin >= 0.8)) {
-      statusCode = "approaching";
-      statusLabel = isLocked ? "已锁定·逼近满" : "逼近满 ≥80%";
-    } else if (isLocked) {
-      statusCode = "locked";
-      statusLabel = "已锁定";
-    }
-  } else if (isLocked) {
-    statusCode = "locked";
-    statusLabel = "已锁定";
+  // Handle confirmed settled record directly (never alter settled rate with scenario slider).
+  if (isSettled && isStrictFinite(parseStrictFinite(settledFundingRate))) {
+    const actual = parseStrictFinite(settledFundingRate);
+    return {
+      weightMode,
+      M,
+      k,
+      wTot: effectiveWTot,
+      wPast: effectiveWPast,
+      wMissing: effectiveWMissing,
+      wRem: 0,
+      wRemPct: 0,
+      sPast: isStrictFinite(sPast) ? sPast : null,
+      pBarPast: isStrictFinite(pBarPast) ? pBarPast : null,
+      pNow: parsedPNow,
+      usedRemaining: null,
+      isSimulated: false,
+      isLocked: true,
+      isSamplingComplete: true,
+      isSettled: true,
+      isExpired: false,
+      canConfirmLock: !isProxy && !dataDegraded,
+      dataSufficient: true,
+      pBarPred: null,
+      fPred: actual,
+      fPredRange: null,
+      fPredBoundOp: null,
+      pBarUpper,
+      pBarLower,
+      upperDegenerate,
+      lowerDegenerate,
+      pCap: null,
+      pFloor: null,
+      pCapRange: null,
+      pFloorRange: null,
+      pCapBoundOp: null,
+      pFloorBoundOp: null,
+      deltaToCap: null,
+      deltaToFloor: null,
+      statusCode: "settled",
+      statusLabel: STATUS_LABELS.settled,
+      pCapLockHint: false,
+      pFloorLockHint: false,
+      capHintText: null,
+      floorHintText: null,
+      lockLikelyText: null,
+      pauseReason: null,
+      utilizationPct:
+        actual >= 0 && fMax > 0
+          ? (actual / fMax) * 100
+          : actual < 0 && fMin < 0
+            ? (actual / fMin) * 100
+            : 0,
+    };
   }
 
-  const wRemPct = wTot > 0 ? (wRem / wTot) * 100 : 0;
-  const pCapLockHint = pCap !== null && pCap < 0;
-  const pFloorLockHint = pFloor !== null && pFloor > 0;
-  const lockLikelyText =
-    pCapLockHint || pFloorLockHint ? "已大概率锁定，除非反向极端溢价才可拉回" : null;
+  // Invalid parameters, missing history, or empty period without valid data.
+  const missingInputsForPred =
+    !validParams ||
+    !dataSufficient ||
+    !isStrictFinite(sPast) ||
+    (effectiveWRem > 0 && !isStrictFinite(usedRemaining)) ||
+    (effectiveWPast === 0 && effectiveWRem === 0);
 
-  const deltaToCap = pCap !== null && Number.isFinite(pNow) ? pCap - pNow : null;
-  const deltaToFloor = pFloor !== null && Number.isFinite(pNow) ? pFloor - pNow : null;
+  // If expired and not yet confirmed settled, flag expired explicitly.
+  if (isExpired) {
+    return {
+      weightMode,
+      M,
+      k,
+      wTot: effectiveWTot,
+      wPast: effectiveWPast,
+      wMissing: effectiveWMissing,
+      wRem: effectiveWRem,
+      wRemPct,
+      sPast: isStrictFinite(sPast) ? sPast : null,
+      pBarPast: isStrictFinite(pBarPast) ? pBarPast : null,
+      pNow: parsedPNow,
+      usedRemaining: isStrictFinite(usedRemaining) ? usedRemaining : null,
+      isSimulated,
+      isLocked: false,
+      isSamplingComplete: Boolean(isSamplingComplete),
+      isSettled: false,
+      isExpired: true,
+      canConfirmLock: false,
+      dataSufficient: false,
+      pBarPred: null,
+      fPred: null,
+      fPredRange: null,
+      fPredBoundOp: null,
+      pBarUpper,
+      pBarLower,
+      upperDegenerate,
+      lowerDegenerate,
+      pCap: null,
+      pFloor: null,
+      pCapRange: null,
+      pFloorRange: null,
+      pCapBoundOp: null,
+      pFloorBoundOp: null,
+      deltaToCap: null,
+      deltaToFloor: null,
+      statusCode: "expired",
+      statusLabel: STATUS_LABELS.expired,
+      pCapLockHint: false,
+      pFloorLockHint: false,
+      capHintText: null,
+      floorHintText: null,
+      lockLikelyText: null,
+      pauseReason: pauseReason || "当前周期已结束，正在等待或拉取下一周期数据",
+      utilizationPct: 0,
+    };
+  }
+
+  if (missingInputsForPred) {
+    // Still expose pCap/pFloor ONLY if sPast, validParams, dataSufficient, and wRem > 0 are valid
+    // (e.g. live pNow is temporarily null while historical candles are complete).
+    const canExposeThresholds =
+      validParams && dataSufficient && isStrictFinite(sPast) && effectiveWRem > 0 && effectiveWMissing === 0;
+    const pCap = canExposeThresholds ? solveRequiredRemainingPremium(effectiveWTot, sPast, effectiveWRem, pBarUpper) : null;
+    const pFloor = canExposeThresholds ? solveRequiredRemainingPremium(effectiveWTot, sPast, effectiveWRem, pBarLower) : null;
+    const reason =
+      pauseReason ||
+      (!validParams
+        ? "合约费率参数无效"
+        : !dataSufficient
+          ? "有效历史样本不足"
+          : effectiveWRem > 0 && !isStrictFinite(usedRemaining)
+            ? "当前实时溢价缺失，无法按维持现值预测"
+            : "数据不足");
+    return {
+      weightMode,
+      M,
+      k,
+      wTot: effectiveWTot,
+      wPast: effectiveWPast,
+      wMissing: effectiveWMissing,
+      wRem: effectiveWRem,
+      wRemPct,
+      sPast: isStrictFinite(sPast) ? sPast : null,
+      pBarPast: isStrictFinite(pBarPast) ? pBarPast : null,
+      pNow: parsedPNow,
+      usedRemaining: null,
+      isSimulated,
+      isLocked: false,
+      isSamplingComplete: false,
+      isSettled: false,
+      isExpired: false,
+      canConfirmLock: false,
+      dataSufficient: false,
+      pBarPred: null,
+      fPred: null,
+      fPredRange: null,
+      fPredBoundOp: null,
+      pBarUpper,
+      pBarLower,
+      upperDegenerate,
+      lowerDegenerate,
+      pCap,
+      pFloor,
+      pCapRange: null,
+      pFloorRange: null,
+      pCapBoundOp: null,
+      pFloorBoundOp: null,
+      deltaToCap: null,
+      deltaToFloor: null,
+      statusCode: "insufficient",
+      statusLabel: STATUS_LABELS.insufficient,
+      pCapLockHint: false,
+      pFloorLockHint: false,
+      capHintText: null,
+      floorHintText: null,
+      lockLikelyText: null,
+      pauseReason: reason,
+      utilizationPct: 0,
+    };
+  }
+
+  // If 1..maxTrailingMissing small trailing bars are absent, NEVER fold wMissing into wRem.
+  // Normalize only over observed+filled + remaining future weight and flag as degraded.
+  const hasSmallMissing = effectiveWMissing > 0 || missingCount > 0;
+  const denomWeight = hasSmallMissing ? effectiveWPast + effectiveWRem : effectiveWTot;
+  const remVal = effectiveWRem > 0 ? usedRemaining : 0;
+  const pBarPred = denomWeight > 0 ? (sPast + effectiveWRem * remVal) / denomWeight : null;
+  const fPred =
+    pBarPred !== null
+      ? computeFundingFromPbar(pBarPred, intervalHours, interest8h, fMin, fMax, band)
+      : null;
+
+  // Thresholds are solved strictly on the full period weight when missing weight is 0.
+  const canSolveStrictThresholds = !hasSmallMissing && effectiveWRem > 0;
+  const pCap = canSolveStrictThresholds
+    ? solveRequiredRemainingPremium(effectiveWTot, sPast, effectiveWRem, pBarUpper)
+    : null;
+  const pFloor = canSolveStrictThresholds
+    ? solveRequiredRemainingPremium(effectiveWTot, sPast, effectiveWRem, pBarLower)
+    : null;
+
+  // Compute remaining=0 funding rate strictly to check whether 0 remaining premium still hits cap/floor.
+  const fIfRemZero =
+    !hasSmallMissing && effectiveWTot > 0
+      ? computeFundingFromPbar(sPast / effectiveWTot, intervalHours, interest8h, fMin, fMax, band)
+      : null;
+
+  // Hyperliquid uncertainty intervals & one-sided conservative bounds.
+  let fPredRange = null;
+  let fPredBoundOp = null;
+  let pCapRange = null;
+  let pFloorRange = null;
+  let pCapBoundOp = null;
+  let pFloorBoundOp = null;
+
+  if (isHyperliquid && hlDeadzone && isStrictFinite(sPastLow) && isStrictFinite(sPastHigh)) {
+    const pBarLowPred = effectiveWTot > 0 ? (sPastLow + effectiveWRem * remVal) / effectiveWTot : null;
+    const pBarHighPred = effectiveWTot > 0 ? (sPastHigh + effectiveWRem * remVal) / effectiveWTot : null;
+    const fLow = pBarLowPred !== null ? computeFundingFromPbar(pBarLowPred, intervalHours, interest8h, fMin, fMax, band) : null;
+    const fHigh = pBarHighPred !== null ? computeFundingFromPbar(pBarHighPred, intervalHours, interest8h, fMin, fMax, band) : null;
+    if (fLow !== null && fHigh !== null) {
+      fPredRange = [Math.min(fLow, fHigh), Math.max(fLow, fHigh)];
+    }
+    if (canSolveStrictThresholds) {
+      const capAtHighPast = solveRequiredRemainingPremium(effectiveWTot, sPastHigh, effectiveWRem, pBarUpper);
+      const capAtLowPast = solveRequiredRemainingPremium(effectiveWTot, sPastLow, effectiveWRem, pBarUpper);
+      const flrAtHighPast = solveRequiredRemainingPremium(effectiveWTot, sPastHigh, effectiveWRem, pBarLower);
+      const flrAtLowPast = solveRequiredRemainingPremium(effectiveWTot, sPastLow, effectiveWRem, pBarLower);
+      if (capAtHighPast !== null && capAtLowPast !== null) {
+        pCapRange = [Math.min(capAtHighPast, capAtLowPast), Math.max(capAtHighPast, capAtLowPast)];
+      }
+      if (flrAtHighPast !== null && flrAtLowPast !== null) {
+        pFloorRange = [Math.min(flrAtHighPast, flrAtLowPast), Math.max(flrAtHighPast, flrAtLowPast)];
+      }
+    }
+  } else if (isHyperliquid && hlCapped && pBarPastBoundOp && effectiveWPast > 0) {
+    if (pBarPastBoundOp === ">=") {
+      // Real P_bar_past >= +4.05% -> real F_pred >= fPred, real p_cap <= pCap, real p_floor <= pFloor
+      fPredBoundOp = ">=";
+      if (pCap !== null) pCapBoundOp = "<=";
+      if (pFloor !== null) pFloorBoundOp = "<=";
+    } else if (pBarPastBoundOp === "<=") {
+      // Real P_bar_past <= -4.05% -> real F_pred <= fPred, real p_cap >= pCap, real p_floor >= pFloor
+      fPredBoundOp = "<=";
+      if (pCap !== null) pCapBoundOp = ">=";
+      if (pFloor !== null) pFloorBoundOp = ">=";
+    }
+  }
+
+  const eps = 1e-9;
+  const samplingDone =
+    Boolean(isSamplingComplete) &&
+    effectiveWRem <= 0 &&
+    !hasSmallMissing;
+  const canConfirmLock = samplingDone && !isProxy && !dataDegraded && !isHyperliquid;
+
+  let statusCode = "normal";
+  let statusLabel = STATUS_LABELS.normal;
+
+  if (samplingDone && !isProxy && !dataDegraded && !isHyperliquid) {
+    statusCode = "awaiting_settlement";
+    statusLabel = STATUS_LABELS.awaiting_settlement;
+  } else if (fPred !== null) {
+    const zeroStillPosCap = !hlDeadzone && !hlCapped && fIfRemZero !== null && fIfRemZero >= fMax - eps;
+    const zeroStillNegCap = !hlDeadzone && !hlCapped && fIfRemZero !== null && fIfRemZero <= fMin + eps;
+
+    if (fPred >= fMax - eps) {
+      if (zeroStillPosCap && effectiveWRem > 0 && !isProxy && !hasSmallMissing && !hlCapped && !hlDeadzone) {
+        statusCode = "cap_pos_zero_rem";
+        statusLabel = STATUS_LABELS.cap_pos_zero_rem;
+      } else {
+        statusCode = "cap_pos";
+        statusLabel = STATUS_LABELS.cap_pos_pred;
+      }
+    } else if (fPred <= fMin + eps) {
+      if (zeroStillNegCap && effectiveWRem > 0 && !isProxy && !hasSmallMissing && !hlCapped && !hlDeadzone) {
+        statusCode = "cap_neg_zero_rem";
+        statusLabel = STATUS_LABELS.cap_neg_zero_rem;
+      } else {
+        statusCode = "cap_neg";
+        statusLabel = STATUS_LABELS.cap_neg_pred;
+      }
+    } else if (fPred >= 0 && fMax > 0 && fPred / fMax >= 0.8) {
+      statusCode = "approaching_pos";
+      statusLabel = STATUS_LABELS.approaching_pos;
+    } else if (fPred < 0 && fMin < 0 && fPred / fMin >= 0.8) {
+      statusCode = "approaching_neg";
+      statusLabel = STATUS_LABELS.approaching_neg;
+    } else {
+      statusCode = "normal";
+      statusLabel = STATUS_LABELS.normal;
+    }
+  }
+
+  // Strictly mathematical conditional hints (no subjective probability labels).
+  const pCapZeroHint = !isSimulated && !hlDeadzone && !hlCapped && pCap !== null && pCap < 0;
+  const pFloorZeroHint = !isSimulated && !hlDeadzone && !hlCapped && pFloor !== null && pFloor > 0;
+  const capHintActive = pCap !== null && pCap < 0 && !hlDeadzone;
+  const floorHintActive = pFloor !== null && pFloor > 0 && !hlDeadzone;
+
+  const fmtPctHint = (x) => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(4)}%`;
+  const capHintText = capHintActive
+    ? pCapBoundOp
+      ? `保守界限：正满所需剩余平均溢价 ${pCapBoundOp} ${fmtPctHint(pCap)}（不低于 ${fmtPctHint(pCap)} 仍可正满）。`
+      : `剩余平均溢价只要不低于 ${fmtPctHint(pCap)}，仍可正满。`
+    : null;
+  const floorHintText = floorHintActive
+    ? pFloorBoundOp
+      ? `保守界限：负满所需剩余平均溢价 ${pFloorBoundOp} ${fmtPctHint(pFloor)}（不高于 ${fmtPctHint(pFloor)} 仍可负满）。`
+      : `剩余平均溢价只要不高于 ${fmtPctHint(pFloor)}，仍可负满。`
+    : null;
+
+  const deltaToCap = pCap !== null && isStrictFinite(parsedPNow) ? pCap - parsedPNow : null;
+  const deltaToFloor = pFloor !== null && isStrictFinite(parsedPNow) ? pFloor - parsedPNow : null;
 
   return {
+    weightMode,
     M,
     k,
-    wTot,
-    wPast,
-    wRem,
+    wTot: effectiveWTot,
+    wPast: effectiveWPast,
+    wMissing: effectiveWMissing,
+    wRem: effectiveWRem,
     wRemPct,
     sPast,
-    pBarPast,
-    pNow,
+    pBarPast: isStrictFinite(pBarPast) ? pBarPast : null,
+    pBarPastLow: isStrictFinite(pBarPastLow) ? pBarPastLow : null,
+    pBarPastHigh: isStrictFinite(pBarPastHigh) ? pBarPastHigh : null,
+    pBarPastBoundOp: k > 0 ? pBarPastBoundOp : null,
+    pNow: parsedPNow,
     usedRemaining,
     isSimulated,
-    isLocked,
+    isLocked: canConfirmLock, // strictly true only when sampling complete on deterministic native data
+    isSamplingComplete: samplingDone,
+    isSettled: false,
+    isExpired: false,
+    canConfirmLock,
+    dataSufficient: true,
+    dataDegraded: Boolean(dataDegraded || hasSmallMissing || isProxy),
     pBarPred,
     fPred,
+    fPredRange,
+    fPredBoundOp,
+    fIfRemZero,
     pBarUpper,
     pBarLower,
     upperDegenerate,
     lowerDegenerate,
     pCap,
     pFloor,
+    pCapRange,
+    pFloorRange,
+    pCapBoundOp,
+    pFloorBoundOp,
     deltaToCap,
     deltaToFloor,
     statusCode,
     statusLabel,
-    pCapLockHint,
-    pFloorLockHint,
-    lockLikelyText,
+    pCapLockHint: capHintActive,
+    pFloorLockHint: floorHintActive,
+    pCapZeroHint,
+    pFloorZeroHint,
+    capHintText,
+    floorHintText,
+    lockLikelyText: null, // Deprecated probability wording intentionally removed
+    pauseReason,
     utilizationPct:
       fPred === null
         ? 0

@@ -1,4 +1,5 @@
 // Lightweight pure SVG mini-chart renderer for expanded row drawers.
+// Uses CSS custom properties strictly so dark and light themes stay consistent.
 
 function fmtPctShort(v) {
   if (!Number.isFinite(v)) return "—";
@@ -30,6 +31,9 @@ function formatClock(ms) {
 export function renderPremiumSvg({
   series,
   pBarPast,
+  pBarPastLow = null,
+  pBarPastHigh = null,
+  pBarPastBoundOp = null,
   pNow,
   pBarUpper,
   pBarLower,
@@ -37,12 +41,13 @@ export function renderPremiumSvg({
   tEndMs,
   mode = "zoom",
   isHyperliquid = false,
+  weightMode = "linear",
   uid = "chart",
 }) {
   const W = 620;
   const H = 196;
   const padL = 56;
-  const padR = 76;
+  const padR = 84;
   const padT = 22;
   const padB = 26;
   const plotW = W - padL - padR;
@@ -54,6 +59,8 @@ export function renderPremiumSvg({
   const values = valid.map((s) => s.p);
   values.push(0);
   if (Number.isFinite(pBarPast)) values.push(pBarPast);
+  if (Number.isFinite(pBarPastLow)) values.push(pBarPastLow);
+  if (Number.isFinite(pBarPastHigh)) values.push(pBarPastHigh);
   if (Number.isFinite(pNow)) values.push(pNow);
 
   let yMin = Math.min(...values);
@@ -64,7 +71,6 @@ export function renderPremiumSvg({
     if (Number.isFinite(pBarUpper)) yMax = Math.max(yMax, pBarUpper);
     if (Number.isFinite(pBarLower)) yMin = Math.min(yMin, pBarLower);
   } else {
-    // Include threshold lines automatically if they are reasonably close to the curve.
     if (Number.isFinite(pBarUpper) && pBarUpper <= yMax + baseSpan * 2.2) {
       yMax = Math.max(yMax, pBarUpper);
     }
@@ -120,26 +126,42 @@ export function renderPremiumSvg({
       );
     } else {
       const yText = isTopEdge ? padT + 12 : padT + plotH - 6;
-      const xPos = isTopEdge ? padL + 6 : padL + 6;
       const arrow = val > yMax ? "↑" : "↓";
       extras.push(
-        `<text x="${xPos}" y="${yText}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace">${arrow} ${escapeAttr(label)} ${escapeAttr(fmtPctShort(val))}（超出视图）</text>`
+        `<text x="${padL + 6}" y="${yText}" fill="${color}" font-size="9.5" font-weight="600" font-family="ui-monospace, Menlo, monospace">${arrow} ${escapeAttr(label)} ${escapeAttr(fmtPctShort(val))}（超出视图）</text>`
       );
     }
   };
   drawThreshold(pBarUpper, "正满线", "var(--pos)", true);
   drawThreshold(pBarLower, "负满线", "var(--neg)", false);
 
+  // Hyperliquid deadzone band [-0.04%, +0.06%]
+  let deadzoneBand = "";
+  if (
+    isHyperliquid &&
+    Number.isFinite(pBarPastLow) &&
+    Number.isFinite(pBarPastHigh) &&
+    pBarPastHigh > pBarPastLow
+  ) {
+    const yHi = yOf(Math.min(yMax, pBarPastHigh));
+    const yLo = yOf(Math.max(yMin, pBarPastLow));
+    const hBand = Math.max(2, yLo - yHi);
+    deadzoneBand = `<rect x="${padL}" y="${yHi.toFixed(1)}" width="${plotW}" height="${hBand.toFixed(1)}" fill="var(--amber-soft)" opacity="0.6" />`;
+  }
+
   // Average past line
   let avgLine = "";
   if (Number.isFinite(pBarPast) && pBarPast >= yMin && pBarPast <= yMax) {
     const yp = yOf(pBarPast);
+    const avgTag = pBarPastBoundOp
+      ? `均值${pBarPastBoundOp}${fmtPctShort(pBarPast)}`
+      : `${weightMode === "equal" ? "均" : "加权"}${fmtPctShort(pBarPast)}`;
     avgLine =
       `<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${padL + plotW}" y2="${yp.toFixed(1)}" stroke="var(--amber)" stroke-width="1" stroke-dasharray="3,3" opacity="0.85" />` +
-      `<text x="${padL + plotW + 6}" y="${(yp + 3.5).toFixed(1)}" fill="var(--warn)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">均值 ${escapeAttr(fmtPctShort(pBarPast))}</text>`;
+      `<text x="${padL + plotW + 6}" y="${(yp + 3.5).toFixed(1)}" fill="var(--warn)" font-size="9.2" font-family="ui-monospace, Menlo, monospace">${escapeAttr(avgTag)}</text>`;
   }
 
-  // Curve path
+  // Curve path (distinguish filled interior gaps with small amber markers)
   let curveMarkup = "";
   const gradId = `fill-${escapeAttr(uid).replace(/[^a-zA-Z0-9_-]/g, "")}`;
   if (valid.length >= 2) {
@@ -149,14 +171,17 @@ export function renderPremiumSvg({
     const lineD = `M ${pts.join(" L ")}`;
     const areaD = `${lineD} L ${xOf(lastPt.ts).toFixed(1)},${yZero.toFixed(1)} L ${xOf(firstPt.ts).toFixed(1)},${yZero.toFixed(1)} Z`;
     if (isHyperliquid) {
-      // Dashed segment for reverse-solved HL SMA -> current live premium
       curveMarkup =
         `<path d="${lineD}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5,3" />` +
         `<circle cx="${xOf(firstPt.ts).toFixed(1)}" cy="${yOf(firstPt.p).toFixed(1)}" r="3.5" fill="var(--amber)" />` +
         `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />` +
-        `<text x="${xOf(firstPt.ts) + 6}" y="${Math.max(padT + 11, yOf(firstPt.p) - 6).toFixed(1)}" fill="var(--amber-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">反推均值</text>` +
+        `<text x="${xOf(firstPt.ts) + 6}" y="${Math.max(padT + 11, yOf(firstPt.p) - 6).toFixed(1)}" fill="var(--amber-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">${escapeAttr(pBarPastBoundOp ? `保守${pBarPastBoundOp}` : "反推均值")}</text>` +
         `<text x="${Math.min(padL + plotW - 44, xOf(lastPt.ts) - 18)}" y="${Math.max(padT + 11, yOf(lastPt.p) - 7).toFixed(1)}" fill="var(--accent-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace">当前</text>`;
     } else {
+      const filledDots = valid
+        .filter((s) => s.filled)
+        .map((s) => `<circle cx="${xOf(s.ts).toFixed(1)}" cy="${yOf(s.p).toFixed(1)}" r="2.2" fill="var(--amber)" stroke="var(--bg)" stroke-width="0.8" />`)
+        .join("");
       curveMarkup =
         `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">` +
         `<stop offset="0%" style="stop-color:var(--accent);stop-opacity:0.24" />` +
@@ -164,13 +189,14 @@ export function renderPremiumSvg({
         `</linearGradient></defs>` +
         `<path d="${areaD}" fill="url(#${gradId})" />` +
         `<path d="${lineD}" fill="none" stroke="var(--accent)" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" />` +
+        filledDots +
         `<circle cx="${xOf(lastPt.ts).toFixed(1)}" cy="${yOf(lastPt.p).toFixed(1)}" r="3.4" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.5" />`;
     }
   } else if (valid.length === 1) {
     const pt = valid[0];
     curveMarkup = `<circle cx="${xOf(pt.ts).toFixed(1)}" cy="${yOf(pt.p).toFixed(1)}" r="4" fill="var(--accent)" />`;
   } else {
-    curveMarkup = `<text x="${padL + plotW / 2}" y="${padT + plotH / 2}" fill="var(--svg-text)" font-size="12" text-anchor="middle">本周期暂无分钟 K 线样本</text>`;
+    curveMarkup = `<text x="${padL + plotW / 2}" y="${padT + plotH / 2}" fill="var(--svg-text)" font-size="12" text-anchor="middle">本周期暂无已收盘采样</text>`;
   }
 
   // X axis labels
@@ -180,8 +206,7 @@ export function renderPremiumSvg({
     `<text x="${padL + plotW / 2}" y="${H - 8}" fill="var(--svg-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="middle">${escapeAttr(formatClock(xMid))}</text>` +
     `<text x="${padL + plotW}" y="${H - 8}" fill="var(--svg-text)" font-size="9.5" font-family="ui-monospace, Menlo, monospace" text-anchor="end">${escapeAttr(formatClock(xEnd))} (结算)</text>`;
 
-  // Border box around plot area
   const plotBox = `<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="var(--svg-border)" stroke-width="1" />`;
 
-  return `<svg class="svg-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="本周期溢价曲线与满费率临界线">${gridTicks.join("")}${plotBox}${zeroLine}${avgLine}${extras.join("")}${curveMarkup}${xAxis}</svg>`;
+  return `<svg class="svg-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="本周期溢价曲线与满费率临界线">${gridTicks.join("")}${deadzoneBand}${plotBox}${zeroLine}${avgLine}${extras.join("")}${curveMarkup}${xAxis}</svg>`;
 }

@@ -1,14 +1,20 @@
 // Main UI controller for Funding Cap Predictor (pure DOM, zero dependencies).
 
-import { CLAMP_BAND, evaluateMarketPrediction } from "./math.js";
-import { EXCHANGE_ORDER, fetchExchange, normalizeBaseSymbol } from "./exchanges.js?v=20261222-1";
-import { renderPremiumSvg } from "./svg.js?v=20261222-1";
+import { CLAMP_BAND, evaluateMarketPrediction } from "./math.js?v=20261230-2";
+import {
+  EXCHANGE_ORDER,
+  fetchExchange,
+  invalidateExchangeCache,
+  normalizeBaseSymbol,
+} from "./exchanges.js?v=20261230-2";
+import { renderPremiumSvg } from "./svg.js?v=20261230-2";
 
 const HOT_SYMBOLS = ["INIT", "BTC", "PEPE", "TRUMP", "ETH", "SOL", "DOGE", "ENA"];
 const RECENT_KEY = "fcp_recent_symbols_v1";
 const THEME_KEY = "fcp_theme_v1";
 const MAX_RECENT = 8;
 const AUTO_REFRESH_MS = 30000;
+const EXPIRY_RETRY_DELAYS_MS = [0, 5000, 15000, 30000, 60000];
 const OKX_PROXY_HINT = "请确认代理将 www.okx.com 走非受限区节点";
 
 const state = {
@@ -21,6 +27,7 @@ const state = {
   assumedRemaining: null, // decimal ratio (e.g. 0.01 = 1%) or null for live P_now
   results: new Map(), // id -> exchange result object
   retrying: new Set(), // exchange ids currently retrying individually
+  expiredTriggeredFor: new Map(), // id -> { tEndMs, lastAttemptMs, attempts }
   expanded: new Set(), // expanded exchange ids
   chartModes: new Map(), // id -> "zoom" | "full"
   lastUpdatedAt: null,
@@ -63,6 +70,13 @@ function fmtPct(v, digits = 4, signed = true) {
   return `${sign}${pct.toFixed(digits)}%`;
 }
 
+function fmtPctRange(range, digits = 4) {
+  if (!Array.isArray(range) || range.length !== 2 || !Number.isFinite(range[0]) || !Number.isFinite(range[1])) {
+    return null;
+  }
+  return `[${fmtPct(range[0], digits)}, ${fmtPct(range[1], digits)}]`;
+}
+
 function fmtNum(v, digits = 2) {
   if (!Number.isFinite(v)) return "—";
   return v.toLocaleString("en-US", {
@@ -71,9 +85,19 @@ function fmtNum(v, digits = 2) {
   });
 }
 
-function fmtCountdown(tEndMs) {
+function fmtTimeStamp(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function getEffectiveNowMs(res) {
+  return Date.now() + (res && Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
+}
+
+function fmtCountdown(tEndMs, nowMs = Date.now()) {
   if (!Number.isFinite(tEndMs)) return "—";
-  const diffSec = Math.max(0, Math.floor((tEndMs - Date.now()) / 1000));
+  const diffSec = Math.max(0, Math.floor((tEndMs - nowMs) / 1000));
   const h = Math.floor(diffSec / 3600);
   const m = Math.floor((diffSec % 3600) / 60);
   const s = diffSec % 60;
@@ -218,25 +242,71 @@ function renderChips() {
   }
 }
 
+function isInSettlementGrace(res, effNow) {
+  return (
+    Boolean(res?.twap?.isSamplingComplete) &&
+    !res?.isProxy &&
+    !res?.isDegraded &&
+    !res?.twap?.dataDegraded &&
+    !res?.isHyperliquid &&
+    Number.isFinite(res?.tEndMs) &&
+    effNow >= res.tEndMs &&
+    effNow < res.tEndMs + 60000
+  );
+}
+
 function computePredictionForRow(res) {
   if (!res || res.status !== "ok") return null;
-  const twap = res.twap;
+  const twap = res.twap || {};
+  const effNow = getEffectiveNowMs(res);
+  const inSettlementGrace = isInSettlementGrace(res, effNow);
+  const expiredNow =
+    !res.isSettled &&
+    (Boolean(res.isExpired) ||
+      (Number.isFinite(res.tEndMs) && effNow >= res.tEndMs && !inSettlementGrace));
   return evaluateMarketPrediction({
+    weightMode: res.weightMode || twap.weightMode || "linear",
     intervalHours: res.intervalHours,
     interest8h: res.interest8h,
     fMin: res.fMin,
     fMax: res.fMax,
     wTot: twap.wTot,
     wPast: twap.wPast,
+    wMissing: twap.wMissing || 0,
     wRem: twap.wRem,
     sPast: twap.sPast,
+    sPastLow: twap.sPastLow ?? null,
+    sPastHigh: twap.sPastHigh ?? null,
+    pBarPastLow: twap.pBarPastLow ?? null,
+    pBarPastHigh: twap.pBarPastHigh ?? null,
+    pBarPastBoundOp: twap.pBarPastBoundOp ?? null,
     k: twap.k,
     M: twap.M,
     pBarPast: twap.pBarPast,
     pNow: res.pNow,
     assumedRemainingPremium: state.assumedRemaining,
     band: CLAMP_BAND,
+    dataSufficient: twap.dataSufficient !== false,
+    dataDegraded: Boolean(res.isDegraded || twap.dataDegraded),
+    isSamplingComplete: Boolean(twap.isSamplingComplete),
+    isSettled: Boolean(res.isSettled),
+    settledFundingRate: res.settledFundingRate,
+    isExpired: expiredNow,
+    isProxy: Boolean(res.isProxy),
+    isHyperliquid: Boolean(res.isHyperliquid),
+    hlCapped: Boolean(res.flags?.hlCapped),
+    hlDeadzone: Boolean(res.flags?.hlDeadzone),
+    missingCount: twap.missingCount || 0,
+    pauseReason: twap.pauseReason || null,
   });
+}
+
+function isDeterministicSummaryRow(res, pred) {
+  if (!res || !pred) return false;
+  if (res.isProxy || res.isDegraded || pred.dataDegraded) return false;
+  if (res.isHyperliquid) return false;
+  if (pred.statusCode === "insufficient" || pred.statusCode === "expired") return false;
+  return true;
 }
 
 function updateScenarioUi() {
@@ -254,8 +324,7 @@ function updateKpis() {
   if (state.loading) {
     el.kpiUpdated.textContent = "正在并发拉取 7 所公开行情…";
   } else if (state.lastUpdatedAt) {
-    const d = new Date(state.lastUpdatedAt);
-    el.kpiUpdated.textContent = `更新于 ${d.toTimeString().slice(0, 8)}`;
+    el.kpiUpdated.textContent = `更新于 ${fmtTimeStamp(state.lastUpdatedAt)}`;
   } else {
     el.kpiUpdated.textContent = "等待查询";
   }
@@ -266,21 +335,46 @@ function updateKpis() {
   let capPos = 0;
   let capNeg = 0;
   let approaching = 0;
+  let excludedEstimateCount = 0;
   let soonestEnd = Infinity;
+  let soonestOffset = 0;
 
   for (const meta of EXCHANGE_ORDER) {
     const res = state.results.get(meta.id);
     if (!res) continue;
     if (res.status === "ok") {
       okCount += 1;
-      if (Number.isFinite(res.tEndMs) && res.tEndMs > Date.now() && res.tEndMs < soonestEnd) {
+      const effNow = getEffectiveNowMs(res);
+      if (Number.isFinite(res.tEndMs) && res.tEndMs > effNow && res.tEndMs < soonestEnd) {
         soonestEnd = res.tEndMs;
+        soonestOffset = res.clockOffsetMs || 0;
       }
       const pred = computePredictionForRow(res);
       if (pred) {
-        if (pred.statusCode === "cap_pos") capPos += 1;
-        else if (pred.statusCode === "cap_neg") capNeg += 1;
-        else if (pred.statusCode === "approaching") approaching += 1;
+        if (!isDeterministicSummaryRow(res, pred)) {
+          excludedEstimateCount += 1;
+        } else if (
+          pred.statusCode === "cap_pos" ||
+          pred.statusCode === "cap_pos_zero_rem" ||
+          ((pred.statusCode === "settled" || pred.statusCode === "awaiting_settlement") &&
+            Number.isFinite(pred.fPred) &&
+            pred.fPred >= res.fMax - 1e-9)
+        ) {
+          capPos += 1;
+        } else if (
+          pred.statusCode === "cap_neg" ||
+          pred.statusCode === "cap_neg_zero_rem" ||
+          ((pred.statusCode === "settled" || pred.statusCode === "awaiting_settlement") &&
+            Number.isFinite(pred.fPred) &&
+            pred.fPred <= res.fMin + 1e-9)
+        ) {
+          capNeg += 1;
+        } else if (
+          pred.statusCode === "approaching_pos" ||
+          pred.statusCode === "approaching_neg"
+        ) {
+          approaching += 1;
+        }
       }
     } else if (res.status === "unlisted") {
       unlistedCount += 1;
@@ -298,13 +392,17 @@ function updateKpis() {
   const totalCap = capPos + capNeg;
   el.kpiCapped.textContent = String(totalCap);
   el.kpiCapped.className = `kpi-value mono${totalCap > 0 ? " has-alert" : ""}`;
-  el.kpiCappedSub.textContent = `正满 ${capPos} · 负满 ${capNeg}`;
+  el.kpiCappedSub.textContent =
+    excludedEstimateCount > 0
+      ? `正满 ${capPos} · 负满 ${capNeg}（不含 ${excludedEstimateCount} 所代理/不足/反推）`
+      : `正满 ${capPos} · 负满 ${capNeg}`;
 
   el.kpiApproaching.textContent = String(approaching);
   el.kpiApproaching.className = `kpi-value mono${approaching > 0 ? " has-warn" : ""}`;
   el.kpiSoonest.dataset.endMs = Number.isFinite(soonestEnd) ? String(soonestEnd) : "";
+  el.kpiSoonest.dataset.offsetMs = Number.isFinite(soonestEnd) ? String(soonestOffset) : "0";
   el.kpiSoonest.textContent = Number.isFinite(soonestEnd)
-    ? `最近结算 ${fmtCountdown(soonestEnd)}`
+    ? `最近结算 ${fmtCountdown(soonestEnd, Date.now() + soonestOffset)}`
     : "最近结算 —";
 }
 
@@ -312,23 +410,39 @@ function buildStatusBadges(res, pred) {
   const stack = h("div", { className: "status-stack" });
   const badgeClassMap = {
     cap_pos: "badge badge-cap-pos",
+    cap_pos_zero_rem: "badge badge-cap-pos",
     cap_neg: "badge badge-cap-neg",
-    approaching: "badge badge-approaching",
-    locked: "badge badge-locked",
+    cap_neg_zero_rem: "badge badge-cap-neg",
+    approaching_pos: "badge badge-approaching",
+    approaching_neg: "badge badge-approaching",
+    awaiting_settlement: "badge badge-locked",
+    settled: "badge badge-locked",
+    insufficient: "badge badge-insufficient",
+    expired: "badge badge-flag-orange",
     normal: "badge badge-normal",
   };
   stack.appendChild(
     h("span", {
       className: badgeClassMap[pred.statusCode] || "badge badge-normal",
       textContent: pred.statusLabel,
+      title: pred.pauseReason || "",
     })
   );
-  if (pred.lockLikelyText && !pred.isLocked) {
+  if (res.isDegraded || res.isProxy) {
     stack.appendChild(
       h("span", {
-        className: "badge badge-flag-orange",
-        textContent: "大概率锁定",
-        title: pred.lockLikelyText,
+        className: "badge badge-degraded",
+        textContent: "已降级·代理估算",
+        title: res.degradedReason || "原生溢价接口不可用，已降级为 Mark-Index 代理估算",
+      })
+    );
+  }
+  if (res.flags?.minuteApprox1h) {
+    stack.appendChild(
+      h("span", {
+        className: "badge badge-approaching",
+        textContent: "1m等权近似",
+        title: "官方 1h 为 5s 等权采样(720点)，当前用 1m 收盘值等权近似(60点)",
       })
     );
   }
@@ -337,7 +451,7 @@ function buildStatusBadges(res, pred) {
       h("span", {
         className: "badge badge-locked",
         textContent: "next_period",
-        title: "下节点费率已锁定，当前溢价计入下下节点",
+        title: "下节点费率已锁定，情景推演不影响该固定费率",
       })
     );
   }
@@ -345,31 +459,85 @@ function buildStatusBadges(res, pred) {
     stack.appendChild(
       h("span", {
         className: "badge badge-flag-orange",
-        textContent: "HL 已封顶保守",
-        title: "盘中已触及 ±0.5% 封顶，真实累计可能更极端，临界值为保守值",
+        textContent: "HL 封顶保守界",
+        title: "盘中已触及 ±0.5%/h 封顶，真实累计可能更极端，当前展示单侧保守界限",
       })
     );
   } else if (res.flags?.hlDeadzone) {
     stack.appendChild(
       h("span", {
         className: "badge badge-approaching",
-        textContent: "死区近似",
-        title: "当前处于死区（≈+0.00125%/h），按基准 I_8h = +0.01% 近似",
+        textContent: "死区多解区间",
+        title: "当前处于 +0.00125%/h 死区，P_bar_past ∈ [-0.04%, +0.06%]",
+      })
+    );
+  }
+  if (pred.capHintText && pred.statusCode !== "settled" && pred.statusCode !== "expired") {
+    stack.appendChild(
+      h("span", {
+        className: "cell-hint pos",
+        textContent: pred.capHintText,
+      })
+    );
+  }
+  if (pred.floorHintText && pred.statusCode !== "settled" && pred.statusCode !== "expired") {
+    stack.appendChild(
+      h("span", {
+        className: "cell-hint neg",
+        textContent: pred.floorHintText,
       })
     );
   }
   return stack;
 }
 
+function formatParamSourceSummary(sources) {
+  if (!sources || typeof sources !== "object") return "—";
+  const parts = [];
+  const labelMap = { intervalHours: "周期", limits: "上下限", interest8h: "利率" };
+  for (const [k, v] of Object.entries(sources)) {
+    const isFallback = String(v).startsWith("fallback_");
+    parts.push(`${labelMap[k] || k}:${isFallback ? `本地默认(${v.replace(/^fallback_default_?/, "") || "默认值"})` : v}`);
+  }
+  return parts.join(" · ");
+}
+
 function buildDrawerRow(res, pred) {
   const chartMode = state.chartModes.get(res.id) || "zoom";
   const alerts = [];
+  const twap = res.twap || {};
 
+  if (res.isDegraded || res.isProxy) {
+    alerts.push(
+      h("div", {
+        className: "alert-banner orange",
+        textContent: `⚠ 数据源已降级为 Mark-Index 代理（原因：${res.degradedReason || "原生接口不可用"}）。精度降低，结果不计入确定性满费率汇总，亦不可确认锁定。`,
+      })
+    );
+  }
+  if (pred.statusCode === "expired") {
+    alerts.push(
+      h("div", {
+        className: "alert-banner orange",
+        textContent: res.expiryRetryExhausted
+          ? "⚠ 当前结算周期已结束，已多次自动重试仍未获取新周期或结算记录；请稍后手动点击「刷新行情」。"
+          : "⚠ 当前结算周期已结束且暂未收到结算确认，上一周期预测已失效；系统正在自动拉取下一周期数据。",
+      })
+    );
+  }
+  if (pred.statusCode === "insufficient") {
+    alerts.push(
+      h("div", {
+        className: "alert-banner orange",
+        textContent: `⚠ 数据不足，已暂停精确预测：${pred.pauseReason || "有效样本不足"}。`,
+      })
+    );
+  }
   if (res.flags?.hlCapped) {
     alerts.push(
       h("div", {
         className: "alert-banner orange",
-        textContent: "⚠ 盘中已触及 ±0.5% 封顶，真实累计可能更极端，临界值为保守值（按 ±4.05% 计算）。",
+        textContent: "⚠ Hyperliquid 盘中已触及 ±0.5%/h 封顶，真实累计可能更极端，预测费率与临界溢价均按单侧保守界限展示。",
       })
     );
   }
@@ -377,52 +545,64 @@ function buildDrawerRow(res, pred) {
     alerts.push(
       h("div", {
         className: "alert-banner amber",
-        textContent: "ℹ Hyperliquid 实时费率位于死区（≈0.00125%/h），已累计均值按基准 I_8h = +0.01% 近似反推。",
+        textContent: `ℹ Hyperliquid 死区多解：基准费率 +0.00125%/h 对应 P_bar_past ∈ [-0.04%, +0.06%]。预测费率范围 ${fmtPctRange(pred.fPredRange) || "—"}，正满临界范围 ${fmtPctRange(pred.pCapRange, 2) || "—"}，负满临界范围 ${fmtPctRange(pred.pFloorRange, 2) || "—"}。`,
       })
     );
   }
-  if (res.flags?.okxNextPeriod) {
+  if (res.flags?.okxNextPeriod && res.lockedPeriod) {
     alerts.push(
       h("div", {
         className: "alert-banner cyan",
-        textContent: "ℹ OKX method = next_period：下节点费率已锁定，当前溢价计入下下节点。",
+        textContent: `ℹ OKX method = next_period：已锁定节点费率 ${fmtPct(res.lockedPeriod.fundingRate, 4)} 不受情景推演影响；上方情景滑块仅作用于后续可预测节点。`,
       })
     );
   }
-  if (pred.isLocked) {
+  if (pred.isSettled) {
     alerts.push(
       h("div", {
         className: "alert-banner cyan",
-        textContent: "ℹ 剩余权重 W_rem = 0：本周期结算费率已锁定。",
+        textContent: `✓ 交易所已确认本周期结算（实际结算费率 ${fmtPct(pred.fPred, 6)}，结算时间 ${fmtTimeStamp(res.settledFundingTime || res.tEndMs)}）。`,
       })
     );
-  } else if (pred.lockLikelyText) {
-    const dir = pred.pCapLockHint ? "正满（p_cap < 0）" : "负满（p_floor > 0）";
+  } else if (pred.statusCode === "awaiting_settlement") {
     alerts.push(
       h("div", {
-        className: "alert-banner orange",
-        textContent: `⚠ ${dir}：${pred.lockLikelyText}。`,
+        className: "alert-banner cyan",
+        textContent: "ℹ 本周期采样已完成（W_rem = 0），等待交易所发布正式结算记录确认「已结算」。",
       })
     );
+  }
+  if (pred.capHintText) {
+    alerts.push(h("div", { className: "alert-banner amber", textContent: `ℹ ${pred.capHintText}` }));
+  }
+  if (pred.floorHintText) {
+    alerts.push(h("div", { className: "alert-banner amber", textContent: `ℹ ${pred.floorHintText}` }));
   }
   for (const n of res.notes || []) {
     if (
-      n.includes("±0.5% 封顶") ||
+      n.includes("已降级") ||
+      n.includes("±0.5%/h 封顶") ||
       n.includes("死区") ||
-      n.includes("next_period") ||
-      n.includes("下节点费率已锁定")
+      n.includes("next_period")
     ) {
       continue;
     }
     alerts.push(h("div", { className: "alert-banner amber", textContent: `ℹ ${n}` }));
   }
 
+  const weightLabel =
+    res.weightMode === "equal"
+      ? res.isHyperliquid
+        ? "5s 等权 SMA (M=720)"
+        : "1m 等权近似 SMA（官方 5s）"
+      : "1m 线性时间递增加权 TWAP (w_i = i)";
+
   const chartCard = h("div", { className: "chart-card" }, [
     h("div", { className: "card-head" }, [
       h("h3", {
         textContent: res.isHyperliquid
-          ? "本小时反推均值 vs 实时溢价（5s 等权 SMA）"
-          : "本周期 1m 溢价走势与满费率平均临界线",
+          ? "本小时反推均值区间 vs 实时溢价（5s 等权 SMA）"
+          : `本周期溢价走势与满费率平均临界线（${res.weightMode === "equal" ? "等权" : "线性加权"}）`,
       }),
       h("button", {
         type: "button",
@@ -439,8 +619,11 @@ function buildDrawerRow(res, pred) {
 
   const svgHolder = h("div");
   svgHolder.innerHTML = renderPremiumSvg({
-    series: res.twap.series,
+    series: twap.series,
     pBarPast: pred.pBarPast,
+    pBarPastLow: twap.pBarPastLow ?? null,
+    pBarPastHigh: twap.pBarPastHigh ?? null,
+    pBarPastBoundOp: twap.pBarPastBoundOp ?? null,
     pNow: res.pNow,
     pBarUpper: pred.pBarUpper,
     pBarLower: pred.pBarLower,
@@ -448,26 +631,45 @@ function buildDrawerRow(res, pred) {
     tEndMs: res.tEndMs,
     mode: chartMode,
     isHyperliquid: res.isHyperliquid,
+    weightMode: res.weightMode || "linear",
     uid: `${res.id}-${res.contract}`,
   });
   chartCard.appendChild(svgHolder);
 
+  const sampleText = twap.sampleCountIsEstimated
+    ? `${pred.M} / ~${pred.k}（按时间估算，非真实采集）`
+    : `${pred.M} / 实采 ${twap.observedCount ?? pred.k}${twap.filledCount > 0 ? ` + 填 ${twap.filledCount}` : ""}${twap.missingCount > 0 ? ` · 缺 ${twap.missingCount}` : ""}`;
+
+  const coverageText = twap.sampleCountIsEstimated
+    ? "实时快照反推（无历史条数）"
+    : Number.isFinite(twap.coverageRatio)
+      ? `${(twap.coverageRatio * 100).toFixed(1)}%（预期 ${twap.expectedPastCount ?? pred.k} 根已收盘）`
+      : "—";
+
   const paramItems = [
-    ["总样本 M / 已采集 k", `${pred.M} / ${pred.k}`],
-    ["W_rem / W_tot", `${fmtNum(pred.wRem, 0)}/${fmtNum(pred.wTot, 0)} (${pred.wRemPct.toFixed(1)}%)`],
+    ["总样本 M / 采样情况", sampleText],
+    ["数据覆盖率", coverageText],
+    ["W_rem / W_tot", `${fmtNum(pred.wRem, 0)} / ${fmtNum(pred.wTot, 0)} (${pred.wRemPct.toFixed(1)}%)`],
+    ["已过缺失权重 W_missing", fmtNum(pred.wMissing || 0, 0)],
     ["累计加权和 S_past", Number.isFinite(pred.sPast) ? pred.sPast.toFixed(6) : "—"],
-    ["已累计均值 P_bar_past", fmtPct(pred.pBarPast, 4)],
+    [
+      "已累计均值 P_bar_past",
+      pred.pBarPastBoundOp
+        ? `${pred.pBarPastBoundOp} ${fmtPct(pred.pBarPast, 4)}`
+        : res.flags?.hlDeadzone
+          ? `${fmtPct(pred.pBarPast, 4)} (区间 [-0.04%, +0.06%])`
+          : fmtPct(pred.pBarPast, 4),
+    ],
     ["基准利率 I_8h", fmtPct(res.interest8h, 4)],
     ["钳位带宽 d", fmtPct(CLAMP_BAND, 4, false)],
     ["正满均值线 P_bar_upper*", fmtPct(pred.pBarUpper, 4)],
     ["负满均值线 P_bar_lower*", fmtPct(pred.pBarLower, 4)],
-    [
-      pred.isSimulated ? "推演假设剩余溢价" : "实时剩余假设 P_now",
-      fmtPct(pred.usedRemaining, 4),
-    ],
+    [pred.isSimulated ? "推演假设剩余溢价" : "实时剩余假设 P_now", fmtPct(pred.usedRemaining, 4)],
     ["预测结算均值 P_bar_pred", fmtPct(pred.pBarPred, 4)],
     ["当前使用上限 / 下限", `${fmtPct(res.fMax, 3)} / ${fmtPct(res.fMin, 3)}`],
-    ["费率占上限比例", `${pred.utilizationPct.toFixed(1)}%`],
+    ["最新采样时间", fmtTimeStamp(twap.latestSampleTs)],
+    ["时钟源 / 偏移", `${res.timeSource || "local"} (${Math.round(res.clockOffsetMs || 0)}ms)`],
+    ["数据源", res.dataSource || "—"],
   ];
 
   const paramsGrid = h("div", { className: "params-grid" });
@@ -482,15 +684,17 @@ function buildDrawerRow(res, pred) {
 
   const paramsCard = h("div", { className: "params-card" }, [
     h("div", { className: "card-head" }, [
-      h("h3", {
-        textContent: res.isHyperliquid ? "等权 SMA 反解参数拆解" : "线性时间加权 TWAP 参数拆解",
-      }),
+      h("h3", { textContent: `${weightLabel} 参数拆解` }),
       h("span", { className: "dim mono", textContent: `N=${res.intervalHours}h` }),
     ]),
     paramsGrid,
     h("div", {
       className: "drawer-foot-note",
-      textContent: `权重模型：${res.isHyperliquid ? "M=720 等权每 5s 采样" : `w_i = i (i=1..${pred.M})，实际观测 ${res.twap.observedCount} 根，缺口填充 ${res.twap.filledCount} 根`} · 合约：${res.contract}`,
+      textContent: `参数来源：${formatParamSourceSummary(res.paramSources)} · 合约：${res.contract}`,
+    }),
+    h("div", {
+      className: "drawer-foot-note warn",
+      textContent: "提示：临界溢价是剩余整个周期所需的加权平均溢价，不是瞬间价格触及该数值就会满费率。",
     }),
   ]);
 
@@ -505,7 +709,7 @@ function buildDrawerRow(res, pred) {
   ]);
 }
 
-function buildThreshLine({ side, label, value, delta, role }) {
+function buildThreshLine({ side, label, value, boundOp, range, delta, role }) {
   const colorClass = side === "cap" ? "pos" : "neg";
   if (!Number.isFinite(value)) {
     return h("div", { className: "thresh-line dim" }, [`${label} —`]);
@@ -519,16 +723,21 @@ function buildThreshLine({ side, label, value, delta, role }) {
   if (role === "primary") {
     children.push(h("span", { className: "thresh-near-tag", textContent: "近" }));
   }
-  children.push(h("span", { className: "thresh-val", textContent: `${label} ${fmtPct(value, 2)}` }));
-  if (Number.isFinite(delta)) {
+  const prefix = boundOp ? `${label} ${boundOp} ` : `${label} `;
+  children.push(h("span", { className: "thresh-val", textContent: `${prefix}${fmtPct(value, 2)}` }));
+  if (range) {
+    children.push(h("span", { className: "thresh-diff", textContent: `区间 ${fmtPctRange(range, 2)}` }));
+  } else if (Number.isFinite(delta)) {
     children.push(h("span", { className: "thresh-diff", textContent: `(差 ${fmtPct(delta, 2)})` }));
   }
   return h("div", { className: classes.join(" ") }, children);
 }
 
 function buildDualProgress(res, pred) {
+  const twap = res.twap || {};
+  const isEqual = res.weightMode === "equal";
   const timePct = pred.M > 0 ? Math.max(0, Math.min(100, (pred.k / pred.M) * 100)) : 0;
-  const weightAccPct = Math.max(0, Math.min(100, 100 - pred.wRemPct));
+  const weightAccPct = pred.wTot > 0 ? Math.max(0, Math.min(100, (pred.wPast / pred.wTot) * 100)) : 0;
   const weightRemPct = Math.max(0, Math.min(100, pred.wRemPct));
 
   return h("div", { className: "dual-prog" }, [
@@ -536,37 +745,42 @@ function buildDualProgress(res, pred) {
       "div",
       {
         className: "dual-prog-row",
-        title: `时间进度：已过 ${pred.k} / ${pred.M} 样本 (${timePct.toFixed(1)}%)`,
+        title: twap.sampleCountIsEstimated
+          ? `估算时间进度：约 ${pred.k} / ${pred.M} 槽位 (${timePct.toFixed(1)}%)，非真实采集条数`
+          : `已收盘采样：${pred.k} / ${pred.M} (${timePct.toFixed(1)}%)${twap.missingCount > 0 ? `，缺口 ${twap.missingCount}` : ""}`,
       },
       [
-        h("span", { className: "dual-prog-label", textContent: "时间" }),
+        h("span", { className: "dual-prog-label", textContent: twap.sampleCountIsEstimated ? "估算" : "时间" }),
         h("div", { className: "prog-bar-wrap" }, [
           h("div", { className: "prog-bar-fill time", style: `width:${timePct.toFixed(1)}%` }),
         ]),
-        h("span", { className: "dual-prog-val", textContent: `${timePct.toFixed(1)}% (${pred.k}/${pred.M})` }),
+        h("span", {
+          className: "dual-prog-val",
+          textContent: twap.sampleCountIsEstimated
+            ? `~${timePct.toFixed(1)}%`
+            : `${timePct.toFixed(1)}% (${pred.k}/${pred.M})`,
+        }),
       ]
     ),
     h(
       "div",
       {
         className: "dual-prog-row",
-        title: res.isHyperliquid
-          ? `Hyperliquid 5s 等权 SMA：已累计 ${weightAccPct.toFixed(1)}%，剩余权重 ${weightRemPct.toFixed(1)}%`
+        title: isEqual
+          ? `等权 SMA：已累计权重 ${weightAccPct.toFixed(1)}%，剩余权重 ${weightRemPct.toFixed(1)}%`
           : `线性 TWAP (w_i=i)：已累计权重 ${weightAccPct.toFixed(1)}%，剩余权重 ${weightRemPct.toFixed(1)}%`,
       },
       [
         h("span", {
           className: "dual-prog-label",
-          textContent: res.isHyperliquid ? "等权" : "权重",
+          textContent: isEqual ? "等权" : "权重",
         }),
         h("div", { className: "prog-bar-wrap" }, [
           h("div", { className: "prog-bar-fill weight", style: `width:${weightAccPct.toFixed(1)}%` }),
         ]),
         h("span", {
           className: "dual-prog-val weight-accent",
-          textContent: res.isHyperliquid
-            ? `SMA 剩 ${weightRemPct.toFixed(1)}%`
-            : `${weightAccPct.toFixed(1)}% · 剩 ${weightRemPct.toFixed(1)}%`,
+          textContent: `${isEqual ? "SMA" : "TWAP"} 剩 ${weightRemPct.toFixed(1)}%`,
         }),
       ]
     ),
@@ -592,15 +806,23 @@ function replaceExchangeRow(id) {
   }
 }
 
-async function retryExchange(id) {
+async function retryExchange(id, { invalidateCache = false } = {}) {
   if (!state.symbol || state.retrying.has(id)) return;
   const sym = state.symbol;
   const seq = state.requestSeq;
+  if (invalidateCache) invalidateExchangeCache(id);
   state.retrying.add(id);
   replaceExchangeRow(id);
   try {
     const res = await fetchExchange(id, sym);
     if (seq !== state.requestSeq || sym !== state.symbol) return;
+    const prevTracker = state.expiredTriggeredFor.get(id);
+    if (
+      res.status === "ok" &&
+      (res.isSettled || (prevTracker && Number.isFinite(res.tEndMs) && res.tEndMs > prevTracker.tEndMs))
+    ) {
+      state.expiredTriggeredFor.delete(id);
+    }
     state.results.set(id, res);
     state.lastUpdatedAt = Date.now();
   } finally {
@@ -614,9 +836,9 @@ async function retryExchange(id) {
 
 function buildRow(meta) {
   const res = state.results.get(meta.id);
-  const tierClass = meta.tier === 1 ? "t1" : meta.tier === 2 ? "t2" : "t3";
+  const tierClass = res?.isDegraded ? "t3" : meta.tier === 1 ? "t1" : meta.tier === 2 ? "t2" : "t3";
+  const shownTierLabel = res?.tierLabel || meta.tierLabel;
 
-  // Loading placeholder
   if (!res) {
     return [
       h("tr", { className: "matrix-row muted", dataset: { exchangeId: meta.id } }, [
@@ -624,7 +846,7 @@ function buildRow(meta) {
           h("div", { className: "venue-cell" }, [
             h("div", { className: "venue-top" }, [
               h("span", { className: "venue-name", textContent: meta.name }),
-              h("span", { className: `tier-badge ${tierClass}`, textContent: meta.tierLabel }),
+              h("span", { className: `tier-badge ${tierClass}`, textContent: shownTierLabel }),
             ]),
             h("span", { className: "venue-contract" }, [h("span", { className: "skel", style: "width:96px" })]),
           ]),
@@ -634,8 +856,8 @@ function buildRow(meta) {
     ];
   }
 
-  // Unlisted graceful mute
   if (res.status === "unlisted") {
+    const isDelisted = Boolean(res.flags?.delisted);
     return [
       h("tr", { className: "matrix-row muted", dataset: { exchangeId: meta.id } }, [
         h("td", {}, [
@@ -644,17 +866,20 @@ function buildRow(meta) {
               h("span", { className: "venue-name", textContent: meta.name }),
               h("span", { className: `tier-badge ${tierClass}`, textContent: meta.tierLabel }),
             ]),
-            h("span", { className: "venue-contract", textContent: `未匹配到 ${state.symbol}` }),
+            h("span", { className: "venue-contract", textContent: isDelisted ? `${state.symbol} 已下架` : `未匹配到 ${state.symbol}` }),
           ]),
         ]),
-        h("td", { colSpan: 4, className: "dim" }, ["该平台未上架此合约（含常见乘数前缀检索）"]),
-        h("td", {}, [h("span", { className: "badge badge-muted", textContent: "未上架" })]),
+        h("td", { colSpan: 4, className: "dim" }, [
+          isDelisted
+            ? (res.notes?.[0] || "该合约已下架（isDelisted=true），不参与预测")
+            : "该平台未上架此合约（含常见乘数前缀检索）",
+        ]),
+        h("td", {}, [h("span", { className: "badge badge-muted", textContent: isDelisted ? "已下架" : "未上架" })]),
         h("td", { className: "num dim" }, ["—"]),
       ]),
     ];
   }
 
-  // Error isolated row with single-exchange retry
   if (res.status === "error") {
     const isRetrying = state.retrying.has(meta.id);
     const errChildren = [
@@ -710,7 +935,7 @@ function buildRow(meta) {
 
   let capRole = "neutral";
   let floorRole = "neutral";
-  if (!pred.isLocked) {
+  if (!pred.isLocked && pred.statusCode !== "insufficient" && pred.statusCode !== "expired") {
     const hasCapDist = Number.isFinite(pred.deltaToCap);
     const hasFloorDist = Number.isFinite(pred.deltaToFloor);
     if (hasCapDist && hasFloorDist) {
@@ -729,12 +954,88 @@ function buildRow(meta) {
     }
   }
 
-  const capLine = pred.isLocked
-    ? h("div", { className: "thresh-line dim", textContent: "正满: 已锁定" })
-    : buildThreshLine({ side: "cap", label: "正", value: pred.pCap, delta: pred.deltaToCap, role: capRole });
-  const floorLine = pred.isLocked
-    ? h("div", { className: "thresh-line dim", textContent: "负满: 已锁定" })
-    : buildThreshLine({ side: "floor", label: "负", value: pred.pFloor, delta: pred.deltaToFloor, role: floorRole });
+  const capLine =
+    pred.isSettled
+      ? h("div", { className: "thresh-line dim", textContent: "正满: 已结算" })
+      : pred.statusCode === "awaiting_settlement"
+        ? h("div", { className: "thresh-line dim", textContent: "正满: 待结算" })
+        : pred.statusCode === "expired" || pred.statusCode === "insufficient"
+          ? h("div", { className: "thresh-line dim", textContent: "正满: —" })
+          : buildThreshLine({
+              side: "cap",
+              label: "正",
+              value: pred.pCap,
+              boundOp: pred.pCapBoundOp,
+              range: pred.pCapRange,
+              delta: pred.deltaToCap,
+              role: capRole,
+            });
+  const floorLine =
+    pred.isSettled
+      ? h("div", { className: "thresh-line dim", textContent: "负满: 已结算" })
+      : pred.statusCode === "awaiting_settlement"
+        ? h("div", { className: "thresh-line dim", textContent: "负满: 待结算" })
+        : pred.statusCode === "expired" || pred.statusCode === "insufficient"
+          ? h("div", { className: "thresh-line dim", textContent: "负满: —" })
+          : buildThreshLine({
+              side: "floor",
+              label: "负",
+              value: pred.pFloor,
+              boundOp: pred.pFloorBoundOp,
+              range: pred.pFloorRange,
+              delta: pred.deltaToFloor,
+              role: floorRole,
+            });
+
+  const predPrefix = pred.isSettled
+    ? "实结 "
+    : pred.statusCode === "expired"
+      ? "过期 "
+      : res.flags?.okxNextPeriod
+        ? (pred.isSimulated ? "下下节点推演 " : "下下节点 ")
+        : (pred.isSimulated ? "推演 " : "预测 ");
+
+  const predDisplay =
+    pred.fPred === null
+      ? `${predPrefix}—`
+      : pred.fPredBoundOp
+        ? `${predPrefix}${pred.fPredBoundOp} ${fmtPct(pred.fPred, 4)}`
+        : `${predPrefix}${fmtPct(pred.fPred, 4)}`;
+
+  const rateColChildren = [
+    h("div", {
+      className: `cell-primary ${rateClass(pred.fPred)}`,
+      textContent: predDisplay,
+    }),
+  ];
+  if (pred.fPredRange) {
+    rateColChildren.push(
+      h("div", {
+        className: "cell-note",
+        textContent: `范围 ${fmtPctRange(pred.fPredRange, 4)}`,
+      })
+    );
+  }
+  if (res.flags?.okxNextPeriod && res.lockedPeriod) {
+    rateColChildren.push(
+      h("div", {
+        className: "cell-sub",
+        textContent: `已锁定节点 ${fmtPct(res.lockedPeriod.fundingRate, 4)}`,
+        title: res.lockedPeriod.note,
+      })
+    );
+  } else {
+    rateColChildren.push(
+      h("div", {
+        className: "cell-sub",
+        textContent: `盘中 ${fmtPct(res.displayFundingRate, 4)}`,
+        title: res.displayFundingNote || "",
+      })
+    );
+  }
+  if (pred.isSimulated) {
+    rateColChildren.push(h("div", { className: "cell-note", textContent: `按假设 ${fmtPct(pred.usedRemaining, 2)}` }));
+  }
 
   const row = h(
     "tr",
@@ -756,7 +1057,7 @@ function buildRow(meta) {
           h("div", { className: "venue-top" }, [
             chevron,
             h("span", { className: "venue-name", textContent: meta.name }),
-            h("span", { className: `tier-badge ${tierClass}`, textContent: meta.tierLabel }),
+            h("span", { className: `tier-badge ${tierClass}`, textContent: shownTierLabel }),
           ]),
           contractLine,
         ]),
@@ -766,8 +1067,12 @@ function buildRow(meta) {
           `${res.intervalHours}h · `,
           h("span", {
             className: "countdown-cell",
-            dataset: { endMs: String(res.tEndMs) },
-            textContent: fmtCountdown(res.tEndMs),
+            dataset: {
+              exchangeId: meta.id,
+              endMs: String(res.tEndMs),
+              offsetMs: String(res.clockOffsetMs || 0),
+            },
+            textContent: fmtCountdown(res.tEndMs, getEffectiveNowMs(res)),
           }),
         ]),
         buildDualProgress(res, pred),
@@ -783,25 +1088,12 @@ function buildRow(meta) {
         }),
         h("div", {
           className: `cell-sub ${rateClass(pred.pBarPast)}`,
-          textContent: `均 ${fmtPct(pred.pBarPast, 4)}`,
+          textContent: pred.pBarPastBoundOp
+            ? `均 ${pred.pBarPastBoundOp} ${fmtPct(pred.pBarPast, 4)}`
+            : `均 ${fmtPct(pred.pBarPast, 4)}`,
         }),
       ]),
-      h("td", { className: "num" }, [
-        h("div", {
-          className: `cell-primary ${rateClass(pred.fPred)}`,
-          textContent: `${pred.isSimulated ? "推演 " : "预测 "}${fmtPct(pred.fPred, 4)}`,
-        }),
-        h("div", {
-          className: "cell-sub",
-          textContent: `盘中 ${fmtPct(res.displayFundingRate, 4)}`,
-          title: res.displayFundingNote || "",
-        }),
-        pred.isSimulated
-          ? h("div", { className: "cell-note", textContent: `按假设 ${fmtPct(pred.usedRemaining, 2)}` })
-          : res.flags?.okxNextPeriod
-            ? h("div", { className: "cell-note", textContent: "下节点已锁定" })
-            : null,
-      ]),
+      h("td", { className: "num" }, rateColChildren),
       h("td", {}, [buildStatusBadges(res, pred)]),
       h("td", { className: "num" }, [h("div", { className: "thresh-grid" }, [capLine, floorLine])]),
     ]
@@ -844,7 +1136,7 @@ function setLoadingUi(loading) {
   el.refreshLabel.textContent = loading ? "刷新中…" : "刷新行情";
 }
 
-async function runSearch(rawSymbol, { silent = false } = {}) {
+async function runSearch(rawSymbol, { silent = false, invalidateCaches = false } = {}) {
   const base = normalizeBaseSymbol(rawSymbol);
   if (!base) return;
   const changed = base !== state.symbol;
@@ -857,12 +1149,17 @@ async function runSearch(rawSymbol, { silent = false } = {}) {
 
   const seq = ++state.requestSeq;
   state.retrying.clear();
-  if (changed || !silent) {
-    if (changed) state.expanded.clear();
-    if (!silent) {
-      state.results.clear();
-      renderTable();
-    }
+  if (changed) {
+    state.expanded.clear();
+    state.expiredTriggeredFor.clear();
+  }
+  if (invalidateCaches) {
+    state.expiredTriggeredFor.clear();
+    invalidateExchangeCache();
+  }
+  if (!silent) {
+    state.results.clear();
+    renderTable();
   }
   setLoadingUi(true);
   updateKpis();
@@ -899,16 +1196,62 @@ function syncAutoRefresh() {
 }
 
 function tickCountdowns() {
+  const nowLocal = Date.now();
+  const expiredIds = [];
+  for (const meta of EXCHANGE_ORDER) {
+    const res = state.results.get(meta.id);
+    if (!res || res.status !== "ok" || !Number.isFinite(res.tEndMs)) continue;
+    const effNow = nowLocal + (Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
+    if (effNow >= res.tEndMs && !res.isSettled) {
+      const inSettlementGrace = isInSettlementGrace(res, effNow);
+      let needsRender = false;
+      if (!inSettlementGrace && !res.isExpired) {
+        res.isExpired = true;
+        needsRender = true;
+      }
+      if (state.symbol && !state.retrying.has(meta.id)) {
+        const rec = state.expiredTriggeredFor.get(meta.id);
+        const tracker = rec && rec.tEndMs === res.tEndMs
+          ? rec
+          : { tEndMs: res.tEndMs, lastAttemptMs: 0, attempts: 0 };
+        if (tracker.attempts < EXPIRY_RETRY_DELAYS_MS.length) {
+          const delay = EXPIRY_RETRY_DELAYS_MS[tracker.attempts];
+          if (tracker.attempts === 0 || nowLocal - tracker.lastAttemptMs >= delay) {
+            tracker.lastAttemptMs = nowLocal;
+            tracker.attempts += 1;
+            state.expiredTriggeredFor.set(meta.id, tracker);
+            res.expiryRetryExhausted = false;
+            expiredIds.push(meta.id);
+          }
+        } else if (!res.expiryRetryExhausted) {
+          res.expiryRetryExhausted = true;
+          needsRender = true;
+        }
+      }
+      if (needsRender) {
+        replaceExchangeRow(meta.id);
+        updateKpis();
+      }
+    }
+  }
+
+  // Auto-invalidate cache and fetch next cycle even when 30s auto-refresh is OFF.
+  for (const id of expiredIds) {
+    retryExchange(id, { invalidateCache: true });
+  }
+
   const cells = document.querySelectorAll(".countdown-cell");
   for (const node of cells) {
     const endMs = Number(node.dataset.endMs);
+    const offsetMs = Number(node.dataset.offsetMs || 0);
     if (Number.isFinite(endMs) && endMs > 0) {
-      node.textContent = fmtCountdown(endMs);
+      node.textContent = fmtCountdown(endMs, Date.now() + (Number.isFinite(offsetMs) ? offsetMs : 0));
     }
   }
   const soonestMs = Number(el.kpiSoonest.dataset.endMs);
+  const soonestOffset = Number(el.kpiSoonest.dataset.offsetMs || 0);
   if (Number.isFinite(soonestMs) && soonestMs > 0) {
-    el.kpiSoonest.textContent = `最近结算 ${fmtCountdown(soonestMs)}`;
+    el.kpiSoonest.textContent = `最近结算 ${fmtCountdown(soonestMs, Date.now() + (Number.isFinite(soonestOffset) ? soonestOffset : 0))}`;
   }
 }
 
@@ -938,7 +1281,7 @@ function bindEvents() {
       el.input.focus();
       return;
     }
-    runSearch(state.symbol, { silent: true });
+    runSearch(state.symbol, { silent: true, invalidateCaches: true });
   });
 
   if (el.themeToggle) {

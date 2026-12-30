@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Funding Cap Predictor · 7 所资金费率满费率预测器</title>
-  <meta name="description" content="实时追踪 Binance、Bybit、Aster、OKX、Gate、Bitget、Hyperliquid 资金费率满费率状态，基于 1m TWAP 与等权 SMA 反解剩余周期临界溢价。" />
+  <meta name="description" content="实时追踪 Binance、Bybit、Aster、OKX、Gate、Bitget、Hyperliquid 资金费率满费率状态，按各所权重模型与原生溢价指数反解剩余周期临界溢价。" />
   <meta name="theme-color" content="#070b11" id="meta-theme-color" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230284c7'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' font-family='monospace' font-weight='700' font-size='28' fill='white'%3EFC%3C/text%3E%3C/svg%3E" />
   <script>
@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=20261230-1" />
+  <link rel="stylesheet" href="./styles.css?v=20261230-2" />
 </head>
 <body>
   <div class="app-shell">
@@ -140,9 +140,9 @@
         <div class="table-title-wrap">
           <h2>交易所预测矩阵</h2>
           <span class="tier-legend">
-            <span class="tier-dot t1"></span>Tier 1 精确 K 线
-            <span class="tier-dot t2"></span>Tier 2 Mark-Index 代理
-            <span class="tier-dot t3"></span>Tier 3 实时反推
+            <span class="tier-dot t1"></span>Tier 1 原生溢价(1m)
+            <span class="tier-dot t2"></span>Tier 2 原生溢价（失败降级代理）
+            <span class="tier-dot t3"></span>Tier 3 实时反推 / 降级估算
           </span>
         </div>
         <span class="hint-text">点击任意已上架行展开走势 SVG 与公式拆解</span>
@@ -168,8 +168,9 @@
 
     <footer class="footer">
       <p>
-        算法说明：6 所采用线性时间加权 TWAP（<code>w_i = i</code>），Hyperliquid 采用 5s 等权 SMA（<code>M = 720</code>，硬锁 <code>±0.5%/h</code>）。
-        Binance / Aster 盘中 <code>lastFundingRate</code> 为滚动参考值，本工具严禁反推，严格基于 1m <code>premiumIndexKlines</code> 重算。
+        算法说明：Binance / Aster <code>1h</code> 与 Hyperliquid 采用等权 SMA（官方 5s 采样 <code>M=720</code>；Binance/Aster 当前以 1m 收盘值近似 60 点），Binance / Aster <code>&gt;1h</code> 与 Bybit / OKX / Gate / Bitget 采用线性时间递增加权 TWAP（<code>w_i = i</code>）。
+        OKX / Gate / Bitget 优先读取原生溢价指数历史，失败时显式降级为 Mark-Index 代理且不计入确定性汇总。
+        <strong>临界溢价是剩余整个周期所需的加权平均溢价，不是瞬间价格触及该数值就会满费率。</strong>
       </p>
       <p class="footer-meta">
         纯前端直连各交易所公开行情接口 · 无后端存储 · 数据仅供参考，不构成投资建议
@@ -177,6 +178,6 @@
     </footer>
   </div>
 
-  <script type="module" src="./js/app.js?v=20261230-1"></script>
+  <script type="module" src="./js/app.js?v=20261230-2"></script>
 </body>
 </html>
