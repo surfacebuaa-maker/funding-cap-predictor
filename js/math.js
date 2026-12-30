@@ -25,6 +25,9 @@ export const DEFAULT_MAX_TRAILING_MISSING = 2;
 export const DEFAULT_CLOSE_GRACE_MS = 5000;
 export const PERIOD_ALIGN_TOLERANCE_MS = 60000;
 export const DEFAULT_SETTLEMENT_GRACE_MS = 60000;
+export const MAX_VALID_EPOCH_MS = 4102444800000; // 2100-01-01T00:00:00Z
+export const PREMIUM_STALE_MS = 65000;
+export const SEVERE_PREMIUM_STALE_MS = 180000;
 
 export const STATUS_LABELS = {
   normal: "正常",
@@ -62,6 +65,15 @@ export function parseStrictFinite(v) {
 
 export function isStrictFinite(v) {
   return typeof v === "number" && Number.isFinite(v);
+}
+
+export function isValidEpochMs(ms) {
+  return isStrictFinite(ms) && ms > 1e12 && ms < MAX_VALID_EPOCH_MS;
+}
+
+export function isReliableIntervalSource(src) {
+  const s = String(src || "").trim();
+  return Boolean(s) && !s.startsWith("fallback_") && s !== "missing" && s !== "unknown";
 }
 
 /**
@@ -240,7 +252,14 @@ export function validatePeriodConsistency({
   intervalHours,
   exchangeNowMs,
   previousFundingTime = null,
+  previousIntervalHours = null,
+  previousTStartMs = null,
+  previousTEndMs = null,
+  previousIntervalSource = null,
   latestSettledTimeMs = null,
+  latestSettledStatus = null,
+  isSettled = false,
+  allowSameEnd = false,
   intervalSource = null,
   fMin = null,
   fMax = null,
@@ -250,9 +269,16 @@ export function validatePeriodConsistency({
   alignmentToleranceMs = PERIOD_ALIGN_TOLERANCE_MS,
   settlementGraceMs = DEFAULT_SETTLEMENT_GRACE_MS,
 } = {}) {
+  const tol = isStrictFinite(alignmentToleranceMs) && alignmentToleranceMs >= 0
+    ? alignmentToleranceMs
+    : PERIOD_ALIGN_TOLERANCE_MS;
+  const grace = isStrictFinite(settlementGraceMs) && settlementGraceMs >= 0
+    ? settlementGraceMs
+    : DEFAULT_SETTLEMENT_GRACE_MS;
+
   const hasPrev = isStrictFinite(previousFundingTime);
   const periodTimeConfirmed =
-    isStrictFinite(tEndMs) && (!hasPrev || tEndMs > previousFundingTime);
+    isStrictFinite(tEndMs) && (!hasPrev || (allowSameEnd ? tEndMs >= previousFundingTime - tol : tEndMs > previousFundingTime));
 
   if (!isStrictFinite(tStartMs) || !isStrictFinite(tEndMs) || !isStrictFinite(intervalHours) || intervalHours <= 0) {
     return {
@@ -305,13 +331,6 @@ export function validatePeriodConsistency({
     };
   }
 
-  const tol = isStrictFinite(alignmentToleranceMs) && alignmentToleranceMs >= 0
-    ? alignmentToleranceMs
-    : PERIOD_ALIGN_TOLERANCE_MS;
-  const grace = isStrictFinite(settlementGraceMs) && settlementGraceMs >= 0
-    ? settlementGraceMs
-    : DEFAULT_SETTLEMENT_GRACE_MS;
-
   const spanMs = tEndMs - tStartMs;
   const expectedSpanMs = intervalHours * 3600000;
   if (spanMs <= 0 || Math.abs(spanMs - expectedSpanMs) > tol) {
@@ -326,19 +345,19 @@ export function validatePeriodConsistency({
   }
 
   const src = String(intervalSource || "").trim();
-  const sourceUnreliable =
-    !src ||
-    src.startsWith("fallback_") ||
-    src === "missing" ||
-    src === "unknown";
-  if (requireReliableIntervalSource && sourceUnreliable) {
+  const sourceUnreliable = !isReliableIntervalSource(src);
+  const prevSourceWasReliable =
+    previousIntervalSource !== null && isReliableIntervalSource(previousIntervalSource);
+  if ((requireReliableIntervalSource || prevSourceWasReliable) && sourceUnreliable) {
     return {
       valid: false,
       periodTimeConfirmed,
       periodParamsConfirmed: false,
       multiPeriodRecovered: false,
       code: "unreliable_interval_source",
-      reason: `结算周期参数缺失或回落默认值 (${src || "unknown"})，等待可靠参数同步`,
+      reason: prevSourceWasReliable
+        ? `结算周期参数来源由 ${previousIntervalSource} 退化为默认回落 (${src || "unknown"})，等待可靠参数同步`
+        : `结算周期参数缺失或回落默认值 (${src || "unknown"})，等待可靠参数同步`,
     };
   }
 
@@ -352,6 +371,47 @@ export function validatePeriodConsistency({
       reason: "新周期起点晚于当前交易所时间，周期参数可能尚未同步",
     };
   }
+  const hasLatestSettled = isStrictFinite(latestSettledTimeMs);
+  const settledIsOwnEnd =
+    Boolean(isSettled) &&
+    hasLatestSettled &&
+    exchangeNowMs >= tEndMs &&
+    Math.abs(latestSettledTimeMs - tEndMs) <= tol;
+  const refPrevEnd = isStrictFinite(previousTEndMs) ? previousTEndMs : hasPrev ? previousFundingTime : null;
+
+  // Reject stale older-period regression against an already-confirmed newer snapshot
+  // before window_already_ended can mask it (e.g. isAwaitingDataOnly retries past tEndMs).
+  if (refPrevEnd !== null && allowSameEnd && tEndMs < refPrevEnd - tol) {
+    return {
+      valid: false,
+      periodTimeConfirmed: false,
+      periodParamsConfirmed: false,
+      multiPeriodRecovered: false,
+      code: "stale_period_regression",
+      reason: "返回了早于已确认周期的旧结算窗口，等待同步",
+    };
+  }
+
+  // Same-cycle parameter consistency check before window_already_ended can mask it.
+  if (refPrevEnd !== null && allowSameEnd && Math.abs(tEndMs - refPrevEnd) <= tol) {
+    const ivChanged =
+      isStrictFinite(previousIntervalHours) &&
+      Math.abs(intervalHours - previousIntervalHours) > 1e-6;
+    const startChanged =
+      isStrictFinite(previousTStartMs) &&
+      Math.abs(tStartMs - previousTStartMs) > tol;
+    if (ivChanged || startChanged) {
+      return {
+        valid: false,
+        periodTimeConfirmed: false,
+        periodParamsConfirmed: false,
+        multiPeriodRecovered: false,
+        code: "period_param_changed_same_end",
+        reason: "结算时刻未变但周期参数或起点已变化，疑似新周期参数提前到达，等待换期确认",
+      };
+    }
+  }
+
   if (requireActiveWindow && exchangeNowMs >= tEndMs) {
     return {
       valid: false,
@@ -363,7 +423,51 @@ export function validatePeriodConsistency({
     };
   }
 
+  // Same-cycle settlement check when settlement timestamp has not advanced.
+  if (refPrevEnd !== null && allowSameEnd && Math.abs(tEndMs - refPrevEnd) <= tol) {
+    if (hasLatestSettled && !settledIsOwnEnd) {
+      const settledAfterStart = latestSettledTimeMs > tStartMs + tol;
+      const staleSettledAfterGrace =
+        exchangeNowMs - tStartMs > grace &&
+        Math.abs(tStartMs - latestSettledTimeMs) > tol;
+      if (settledAfterStart || staleSettledAfterGrace) {
+        return {
+          valid: false,
+          periodTimeConfirmed: true,
+          periodParamsConfirmed: false,
+          multiPeriodRecovered: false,
+          code: "latest_settlement_mismatch",
+          reason: "最新结算记录与当前周期起点不一致，疑似周期参数滞后",
+        };
+      }
+    }
+    return {
+      valid: true,
+      periodTimeConfirmed: true,
+      periodParamsConfirmed: true,
+      multiPeriodRecovered: false,
+      code: "ok",
+      reason: null,
+    };
+  }
+
   if (!hasPrev) {
+    if (hasLatestSettled && !settledIsOwnEnd) {
+      const settledAfterStart = latestSettledTimeMs > tStartMs + tol;
+      const staleSettledAfterGrace =
+        exchangeNowMs - tStartMs > grace &&
+        Math.abs(tStartMs - latestSettledTimeMs) > tol;
+      if (settledAfterStart || staleSettledAfterGrace) {
+        return {
+          valid: false,
+          periodTimeConfirmed: true,
+          periodParamsConfirmed: false,
+          multiPeriodRecovered: false,
+          code: "latest_settlement_mismatch",
+          reason: "首次校验发现最新结算记录与推导周期起点不一致，疑似周期参数滞后",
+        };
+      }
+    }
     return {
       valid: true,
       periodTimeConfirmed: true,
@@ -386,7 +490,6 @@ export function validatePeriodConsistency({
   }
 
   const startDelta = tStartMs - previousFundingTime;
-  const hasLatestSettled = isStrictFinite(latestSettledTimeMs);
 
   if (startDelta < -tol) {
     return {
@@ -441,6 +544,30 @@ export function validatePeriodConsistency({
         multiPeriodRecovered: false,
         code: "latest_settlement_mismatch",
         reason: "跨周期恢复时推导起点与最新结算记录不一致，等待参数同步",
+      };
+    }
+  } else {
+    // Without a settlement record, verify the jump aligns with an integer multiple of intervalHours.
+    const rem = startDelta % expectedSpanMs;
+    const gridAligned = rem <= tol || expectedSpanMs - rem <= tol;
+    if (!gridAligned) {
+      return {
+        valid: false,
+        periodTimeConfirmed: true,
+        periodParamsConfirmed: false,
+        multiPeriodRecovered: false,
+        code: "multi_period_grid_mismatch",
+        reason: `跨周期恢复时起点偏移 (${(startDelta / 3600000).toFixed(2)}h) 与周期参数 (${intervalHours}h) 网格不对齐，且缺少结算记录核验`,
+      };
+    }
+    if (latestSettledStatus === "error") {
+      return {
+        valid: false,
+        periodTimeConfirmed: true,
+        periodParamsConfirmed: false,
+        multiPeriodRecovered: false,
+        code: "settlement_history_unavailable",
+        reason: "跨周期恢复时历史结算接口失败，无法完成起点核验，等待重试",
       };
     }
   }
@@ -574,6 +701,8 @@ function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastC
     interiorMissingCount: 0,
     maxConsecutiveGap: missingPastCount,
     duplicateCount: 0,
+    invalidTimestampCount: 0,
+    invalidCloseTimeCount: 0,
     provisionalCount: 0,
     expectedPastCount: missingPastCount,
     coverageRatio: missingPastCount === 0 ? 1 : 0,
@@ -594,6 +723,24 @@ function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastC
   };
 }
 
+function resolveBarCloseTimeMs({ ts, hasExplicitClose, rawCloseTimeMs, slotCloseTs, windowMode }) {
+  const fallback = windowMode === "end_inclusive" ? ts : slotCloseTs;
+  if (!hasExplicitClose) {
+    return { closeTimeMs: fallback, invalid: false };
+  }
+  const ct = parseStrictFinite(rawCloseTimeMs);
+  // Valid 1m close boundary: epoch ms, >= sample timestamp, and aligned to [slotCloseTs - 1, slotCloseTs].
+  if (
+    isValidEpochMs(ct) &&
+    ct >= ts &&
+    ct >= slotCloseTs - 1 &&
+    ct <= slotCloseTs
+  ) {
+    return { closeTimeMs: ct, invalid: false };
+  }
+  return { closeTimeMs: fallback, invalid: true };
+}
+
 /**
  * Build a slot-aware weighted premium state supporting both "linear" (w_i = i)
  * and "equal" (w_i = 1) weighting models.
@@ -603,7 +750,7 @@ function emptyPeriodState({ M, wTot, weightMode, tStartMs, tEndMs, expectedPastC
  * - filled: small interior gap forward-filled strictly between two observed slots
  * - missing: elapsed past slot with no valid closed sample (never backfilled, never treated as future)
  * - provisional: currently forming bar (never counted in sPast/wPast; usable only as pNow)
- * - future: slot whose close time has not yet passed
+ * - future: slot whose close time has not yet passed (unstarted bars excluded entirely)
  */
 export function computeWeightedPremiumState(samples, intervalHours, options = {}) {
   const {
@@ -629,7 +776,13 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
         ? "bar_close"
         : "bar_open";
 
-  if (!isStrictFinite(intervalHours) || intervalHours <= 0 || !isStrictFinite(slotDurationMs) || slotDurationMs <= 0) {
+  if (
+    !isStrictFinite(intervalHours) ||
+    intervalHours <= 0 ||
+    !isStrictFinite(slotDurationMs) ||
+    slotDurationMs <= 0 ||
+    (tStartMs !== null && !isValidEpochMs(tStartMs))
+  ) {
     return {
       weightMode,
       M: 0,
@@ -650,6 +803,8 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       interiorMissingCount: 0,
       maxConsecutiveGap: 0,
       duplicateCount: 0,
+      invalidTimestampCount: 0,
+      invalidCloseTimeCount: 0,
       provisionalCount: 0,
       expectedPastCount: 0,
       coverageRatio: 0,
@@ -664,7 +819,7 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       dataSufficient: false,
       dataDegraded: false,
       sampleCountIsEstimated: false,
-      pauseReason: "结算周期参数无效",
+      pauseReason: tStartMs !== null && !isValidEpochMs(tStartMs) ? "周期起点时间戳无效" : "结算周期参数无效",
       tStartMs: null,
       tEndMs: null,
     };
@@ -677,22 +832,42 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
 
   const normalizedInput = Array.isArray(samples) ? samples : [];
   const validRaw = [];
+  let invalidTimestampCount = 0;
+  let invalidCloseTimeCount = 0;
   for (const s of normalizedInput) {
     if (!s || typeof s !== "object") continue;
     const ts = parseStrictFinite(s.ts);
     const p = parseStrictFinite(s.p);
-    if (!Number.isFinite(ts) || !Number.isFinite(p)) continue;
-    const closeTimeMs = parseStrictFinite(s.closeTimeMs);
+    if (!Number.isFinite(ts)) {
+      if (s.ts !== undefined && s.ts !== null && s.ts !== "") invalidTimestampCount += 1;
+      continue;
+    }
+    if (!isValidEpochMs(ts)) {
+      invalidTimestampCount += 1;
+      continue;
+    }
+    if (!Number.isFinite(p)) continue;
+    const hasExplicitClose =
+      Object.prototype.hasOwnProperty.call(s, "closeTimeMs") &&
+      s.closeTimeMs !== undefined;
     validRaw.push({
       ts,
       p,
-      closeTimeMs: Number.isFinite(closeTimeMs) ? closeTimeMs : null,
+      hasExplicitClose,
+      rawCloseTimeMs: hasExplicitClose ? s.closeTimeMs : undefined,
       confirmed: s.confirmed === undefined || s.confirmed === null ? null : Boolean(s.confirmed),
     });
   }
   validRaw.sort((a, b) => a.ts - b.ts);
 
-  // Track explicitly supplied provisional samples as well.
+  const baseTs = isValidEpochMs(tStartMs)
+    ? tStartMs
+    : validRaw.length > 0
+      ? validRaw[0].ts
+      : null;
+  const endTs = baseTs !== null ? baseTs + M * slotDurationMs : null;
+
+  // Track explicitly supplied provisional samples as well (never accept invalid or future unstarted timestamps).
   let provisionalPremium = null;
   let provisionalTs = null;
   let provisionalCount = 0;
@@ -701,7 +876,11 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       if (!s || typeof s !== "object") continue;
       const ts = parseStrictFinite(s.ts);
       const p = parseStrictFinite(s.p);
-      if (!Number.isFinite(ts) || !Number.isFinite(p)) continue;
+      if (!isValidEpochMs(ts) || !Number.isFinite(p)) continue;
+      if (isStrictFinite(nowMs) && ts > nowMs) continue;
+      if (baseTs !== null) {
+        if (windowMode === "end_inclusive" ? (ts <= baseTs || ts > endTs) : (ts < baseTs || ts >= endTs)) continue;
+      }
       provisionalCount += 1;
       if (provisionalTs === null || ts >= provisionalTs) {
         provisionalTs = ts;
@@ -709,13 +888,6 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       }
     }
   }
-
-  const baseTs = isStrictFinite(tStartMs)
-    ? tStartMs
-    : validRaw.length > 0
-      ? validRaw[0].ts
-      : null;
-  const endTs = baseTs !== null ? baseTs + M * slotDurationMs : null;
 
   // Determine how many slots have elapsed and closed according to nowMs (if provided).
   let expectedPastCount = 0;
@@ -748,6 +920,8 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       slotDurationMs,
       sampleTimeKind: resolvedTimeKind,
     });
+    st.invalidTimestampCount = invalidTimestampCount;
+    st.invalidCloseTimeCount = invalidCloseTimeCount;
     st.provisionalCount = provisionalCount;
     st.provisionalPremium = provisionalPremium;
     st.provisionalTs = provisionalTs;
@@ -775,19 +949,34 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     }
     if (idx < 1 || idx > M) continue;
 
+    const slotStartTs = baseTs + (idx - 1) * slotDurationMs;
     const slotOpenTs = baseTs + (windowMode === "end_inclusive" ? idx * slotDurationMs : (idx - 1) * slotDurationMs);
     const slotCloseTs = baseTs + idx * slotDurationMs;
+
+    // Exclude future unstarted bars/samples completely (never provisional, never closed).
+    if (isStrictFinite(nowMs)) {
+      if (windowMode === "end_inclusive") {
+        if (slotStartTs > nowMs) continue;
+      } else if (s.ts > nowMs) {
+        continue;
+      }
+    }
+
+    const { closeTimeMs: effectiveCloseTimeMs, invalid: badClose } = resolveBarCloseTimeMs({
+      ts: s.ts,
+      hasExplicitClose: s.hasExplicitClose,
+      rawCloseTimeMs: s.rawCloseTimeMs,
+      slotCloseTs,
+      windowMode,
+    });
+    if (badClose) invalidCloseTimeCount += 1;
 
     // Decide whether this sample is strictly closed or still provisional/unclosed.
     let isClosed = true;
     if (s.confirmed === false) {
       isClosed = false;
     } else if (isStrictFinite(nowMs)) {
-      if (s.closeTimeMs !== null) {
-        isClosed = s.closeTimeMs <= nowMs;
-      } else {
-        isClosed = slotCloseTs <= nowMs;
-      }
+      isClosed = effectiveCloseTimeMs <= nowMs;
     }
 
     if (!isClosed) {
@@ -798,9 +987,7 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     const obsCloseTimeMs =
       resolvedTimeKind === "sample_ts" || resolvedTimeKind === "bar_close"
         ? s.ts
-        : s.closeTimeMs !== null
-          ? s.closeTimeMs
-          : slotCloseTs;
+        : effectiveCloseTimeMs;
 
     const prev = bySlot.get(idx);
     if (prev) {
@@ -835,6 +1022,8 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
       sampleTimeKind: resolvedTimeKind,
     });
     st.duplicateCount = duplicateCount;
+    st.invalidTimestampCount = invalidTimestampCount;
+    st.invalidCloseTimeCount = invalidCloseTimeCount;
     st.provisionalCount = provisionalCount;
     st.provisionalPremium = provisionalPremium;
     st.provisionalTs = provisionalTs;
@@ -1000,6 +1189,8 @@ export function computeWeightedPremiumState(samples, intervalHours, options = {}
     interiorMissingCount,
     maxConsecutiveGap,
     duplicateCount,
+    invalidTimestampCount,
+    invalidCloseTimeCount,
     provisionalCount,
     expectedPastCount: clampedHorizon,
     coverageRatio,

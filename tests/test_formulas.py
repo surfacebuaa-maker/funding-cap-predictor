@@ -3055,6 +3055,987 @@ globalThis.__extra = { row: getEl("matrix-body").children[3].textContent, drawer
         self.assertNotIn("溢价滞后", os_out["drawer"])
 
 
+class TestRound5RegressionSuite(unittest.TestCase):
+    def test_r5_1_unified_period_validation_all_entries(self) -> None:
+        """P0: cold/coldCorrect/coldMissing/click/submit/auto/early/sleepHistory/sleepMissing, source downgrade, stale regression, grid mismatch."""
+        js_unit = """
+const T = 1797854400000, H = 3600000;
+const out = {
+  sameEndParamChange: validatePeriodConsistency({
+    tStartMs: T - H, tEndMs: T, intervalHours: 1, exchangeNowMs: T - 10000,
+    previousFundingTime: T, previousIntervalHours: 4, previousTStartMs: T - 4 * H, previousTEndMs: T,
+    previousIntervalSource: "fundingInfo", intervalSource: "fundingInfo",
+    allowSameEnd: true, requireReliableIntervalSource: true,
+  }),
+  sourceDowngradeSameEnd: validatePeriodConsistency({
+    tStartMs: T - 4 * H, tEndMs: T, intervalHours: 4, exchangeNowMs: T - 10000,
+    previousFundingTime: T, previousIntervalHours: 4, previousTStartMs: T - 4 * H, previousTEndMs: T,
+    previousIntervalSource: "fundingInfo", intervalSource: "fallback_default",
+    allowSameEnd: true, requireReliableIntervalSource: false,
+  }),
+  staleRegression: validatePeriodConsistency({
+    tStartMs: T - 4 * H, tEndMs: T, intervalHours: 4, exchangeNowMs: T + 1000,
+    previousFundingTime: T + H, previousIntervalHours: 1, previousTStartMs: T, previousTEndMs: T + H,
+    previousIntervalSource: "fundingInfo", intervalSource: "fundingInfo",
+    allowSameEnd: true, requireReliableIntervalSource: true,
+  }),
+  coldMismatch: validatePeriodConsistency({
+    tStartMs: T - 3 * H, tEndMs: T + H, intervalHours: 4, exchangeNowMs: T + 1000,
+    previousFundingTime: null, latestSettledTimeMs: T + 1, latestSettledStatus: "ok",
+    intervalSource: "fundingInfo", requireReliableIntervalSource: true,
+  }),
+  coldMatch: validatePeriodConsistency({
+    tStartMs: T, tEndMs: T + H, intervalHours: 1, exchangeNowMs: T + 1000,
+    previousFundingTime: null, latestSettledTimeMs: T + 1, latestSettledStatus: "ok",
+    intervalSource: "fundingInfo", requireReliableIntervalSource: true,
+  }),
+  multiPeriodGridMismatch: validatePeriodConsistency({
+    tStartMs: T + 7 * H, tEndMs: T + 11 * H, intervalHours: 4, exchangeNowMs: T + 10 * H + 1000,
+    previousFundingTime: T, latestSettledTimeMs: null, latestSettledStatus: "error",
+    intervalSource: "fundingInfo", requireReliableIntervalSource: true, requireActiveWindow: true,
+  }),
+  multiPeriodHistory503Aligned: validatePeriodConsistency({
+    tStartMs: T + 8 * H, tEndMs: T + 12 * H, intervalHours: 4, exchangeNowMs: T + 10 * H + 1000,
+    previousFundingTime: T, latestSettledTimeMs: null, latestSettledStatus: "error",
+    intervalSource: "fundingInfo", requireReliableIntervalSource: true, requireActiveWindow: true,
+  }),
+};
+emit(out);
+"""
+        u = run_js_harness(js_unit)
+        self.assertFalse(u["sameEndParamChange"]["valid"])
+        self.assertEqual(u["sameEndParamChange"]["code"], "period_param_changed_same_end")
+        self.assertFalse(u["sourceDowngradeSameEnd"]["valid"])
+        self.assertEqual(u["sourceDowngradeSameEnd"]["code"], "unreliable_interval_source")
+        self.assertFalse(u["staleRegression"]["valid"])
+        self.assertEqual(u["staleRegression"]["code"], "stale_period_regression")
+        self.assertFalse(u["coldMismatch"]["valid"])
+        self.assertEqual(u["coldMismatch"]["code"], "latest_settlement_mismatch")
+        self.assertTrue(u["coldMatch"]["valid"])
+        self.assertFalse(u["multiPeriodGridMismatch"]["valid"])
+        self.assertEqual(u["multiPeriodGridMismatch"]["code"], "multi_period_grid_mismatch")
+        self.assertFalse(u["multiPeriodHistory503Aligned"]["valid"])
+        self.assertEqual(u["multiPeriodHistory503Aligned"]["code"], "settlement_history_unavailable")
+
+        # End-to-end matrix matching all P0 entry triggers
+        def run_trigger(scenario: str) -> list:
+            action = r"""
+const T = 1797854400000, H = 3600000, scenario = "CASE";
+const isSleep = scenario.startsWith("sleep"), isCold = scenario.startsWith("cold");
+let dt = isCold ? 1000 : scenario === "auto" ? -29800 : -55000, nfi = 0, npi = 0;
+Date.now = () => T + dt;
+const capture = [];
+const turn = async () => { for (let i = 0; i < 40; i++) await tick(); };
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "BTWUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) {
+    nfi++;
+    let h = dt < 5000 ? 4 : 1;
+    if (scenario === "coldCorrect") h = 1;
+    if (scenario === "coldMissing" && dt < 5000) return mk([]);
+    if (scenario === "early") h = dt < -11000 ? 4 : 1;
+    if (isSleep) h = dt < 36005000 ? 4 : 1;
+    return mk([{ symbol: "BTWUSDT", fundingIntervalHours: h, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  }
+  const next = dt < 0 ? T : T + (isSleep ? 11 : 1) * H;
+  if (url.includes("premiumIndex?")) { npi++; return mk({ nextFundingTime: next, interestRate: ".0001", time: Date.now() }); }
+  if (url.includes("premiumIndexKlines?")) {
+    const rows = [];
+    for (let t = Number(url.match(/startTime=(\d+)/)[1]); t <= Date.now() && t < next; t += 60000) {
+      let p = t < (isSleep ? T + 10 * H : T) ? -0.08 : 0;
+      if (scenario === "early" && t >= T - H) p = 0;
+      rows.push([t, p, p, p, p, 0, t + 59999]);
+    }
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) {
+    if (scenario === "sleepMissing" && dt >= 0) return { ok: false, status: 503, headers: { get() { return null; } }, async json() { return {}; } };
+    return mk([{ fundingTime: T + (isSleep ? 10 : 0) * H + 1, fundingRate: "-.02" }]);
+  }
+  return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+};
+getEl("symbol-input").value = "BTW";
+getEl("search-form").dispatch("submit");
+await turn();
+const rec = () => capture.push({ dt, npi, nfi, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+rec();
+if (scenario === "auto") { const a = getEl("auto-refresh-toggle"); a.checked = true; a.dispatch("change"); }
+const steps = scenario === "auto"
+  ? [...Array.from({ length: 12 }, (_, i) => 200 + 30000 * i), ...Array.from({ length: 60 }, (_, i) => -29050 + 1000 * i)].filter((t) => t <= 330200).sort((a, b) => a - b)
+  : isSleep ? [36001000, 36007000, 36017000, 36180000]
+  : scenario === "early" ? [-10000, -5000, 1000, 7000, 17000, 180000]
+  : isCold ? [7000, 17000, 62000, 180000]
+  : [200, 1000, 2000, 7000, 17000, 62000, 180000];
+for (const w of steps) {
+  dt = w;
+  if ((scenario === "click" && dt === 200) || (scenario === "early" && dt === -10000)) getEl("refresh-btn").dispatch("click");
+  else if (scenario === "submit" && dt === 200) getEl("search-form").dispatch("submit");
+  else if (scenario === "auto" && dt % 30000 === 200) { for (const it of INTERVALS) if (it.ms === 30000) it.fn(); }
+  else { for (const it of INTERVALS) if (it.ms === 1000) it.fn(); }
+  await turn();
+  if (scenario !== "auto" || capture.at(-1)?.npi !== npi) rec();
+}
+globalThis.__extra = capture;
+""".replace("CASE", scenario)
+            return run_app_scenario("", action)["extra"]
+
+        for name in ("cold", "coldCorrect", "coldMissing", "click", "submit", "auto", "sleepHistory", "sleepMissing"):
+            samples = run_trigger(name)
+            for s in samples:
+                if s["dt"] >= 0:
+                    self.assertEqual(s["kpi"], "0", f"{name} dt={s['dt']}")
+                    self.assertNotIn("180/240", s["row"], f"{name} dt={s['dt']}")
+                    self.assertNotIn("预测 -2.0000%", s["row"], f"{name} dt={s['dt']}")
+            self.assertIn("1h ·", samples[-1]["row"], name)
+            self.assertIn("预测 +", samples[-1]["row"], name)
+            if name == "sleepMissing":
+                self.assertIn("历史核验降级", samples[-1]["row"])
+        early_samples = run_trigger("early")
+        self.assertIn("周期参数同步中", early_samples[1]["row"])
+        self.assertNotIn("1h ·", early_samples[1]["row"])
+        self.assertIn("周期参数同步中", early_samples[2]["row"])
+        self.assertNotIn("已过期", early_samples[2]["row"])
+        self.assertIn("1h ·", early_samples[-1]["row"])
+        self.assertIn("预测 +0.0013%", early_samples[-1]["row"])
+
+    def test_r5_2_okx_candidate_selection_and_cross_venue_audit(self) -> None:
+        """P1: OKX firstOld/firstFresh/firstOldHistory/midSevere/midFreshHistory/midStaleSame/midControl/midEmpty + severely stale pause + scenario + Bitget stale proxy ticker."""
+        def run_okx_case(scenario: str) -> list:
+            js = r"""
+const T = 1798617600000, H = 3600000, scenario = "CASE", startAt3 = scenario.startsWith("mid");
+const startDt = scenario === "midBothSeverelyStale" ? 361000 : startAt3 ? 211000 : 10000;
+let dt = startDt;
+Date.now = () => T + dt;
+const capture = [];
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return { code: "0", data: d }; } });
+  if (!url.includes("okx.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk([{ ts: Date.now() }]);
+  if (url.includes("funding-rate?")) {
+    const stale = ["firstOld", "firstOldHistory", "midSevere", "midEmpty", "midFreshHistory", "midStaleSame", "midBothSeverelyStale"].includes(scenario);
+    const stamp = stale && dt <= startDt
+      ? (scenario === "midStaleSame" ? T + 9000 : scenario === "midBothSeverelyStale" ? T + 1000 : T - 20000)
+      : Date.now() - 1000;
+    return mk([{
+      instId: "BTC-USDT-SWAP", fundingTime: T + 8 * H, prevFundingTime: T, nextFundingTime: T + 16 * H,
+      interestRate: ".0001", minFundingRate: "-.00375", maxFundingRate: ".00375",
+      premium: stamp < T || (["midStaleSame", "midBothSeverelyStale"].includes(scenario) && dt === startDt) ? ".005" : "0",
+      formulaType: "withRate", method: "current_period", fundingRate: ".0001", ts: stamp,
+    }]);
+  }
+  if (url.includes("premium-history?")) {
+    if (scenario === "firstOldHistory") return mk([{ ts: T - 20000, premium: ".005" }]);
+    if (!startAt3 || scenario === "midEmpty") return mk([]);
+    if (scenario === "midBothSeverelyStale") {
+      // 4/5 bars closed (coverage 80%, trailingMissing=1 <= 2 -> dataSufficient=true), latest ts T+180s is 181s old (severely stale!)
+      return mk([0, 60000, 120000, 180000].map((x) => ({ ts: T + x, premium: "0" })).reverse());
+    }
+    const rows = [0, 60000, 120000].map((x) => ({ ts: T + x, premium: "0" }));
+    if (["midFreshHistory", "midStaleSame"].includes(scenario)) rows.push({ ts: Date.now() - 3000, premium: "0" });
+    return mk(rows.reverse());
+  }
+  if (url.includes("mark-price-candles") || url.includes("index-candles")) return mk([]);
+  return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+};
+getEl("symbol-input").value = "BTC";
+getEl("search-form").dispatch("submit");
+for (const e of [0, 6000]) {
+  dt = startDt + e;
+  if (e) for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let i = 0; i < 40; i++) await tick();
+  const row = getEl("matrix-body").children[3];
+  if (!e) row.dispatch("click");
+  await tick();
+  const rec = { dt, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[3].textContent, drawer: getEl("matrix-body").children[4].textContent };
+  if (scenario === "midBothSeverelyStale" && !e) {
+    getEl("scenario-input").value = "0";
+    getEl("scenario-input").dispatch("input");
+    await tick();
+    rec.simRow = getEl("matrix-body").children[3].textContent;
+  }
+  capture.push(rec);
+}
+globalThis.__extra = capture;
+""".replace("CASE", scenario)
+            return run_app_scenario("", js)["extra"]
+
+        for name in ("firstOld", "firstOldHistory", "midEmpty"):
+            c = run_okx_case(name)
+            self.assertEqual(c[0]["kpi"], "0", name)
+            self.assertIn("等待新周期行情", c[0]["row"], name)
+            self.assertNotIn("+0.3750%", c[0]["row"], name)
+        ff = run_okx_case("firstFresh")
+        self.assertIn("预测 +0.0100%", ff[0]["row"])
+        self.assertIn("接口返回时间", ff[0]["drawer"])
+        ms = run_okx_case("midSevere")
+        self.assertEqual(ms[0]["kpi"], "0")
+        self.assertIn("溢价滞后", ms[0]["row"])
+        self.assertNotIn("+0.3750%", ms[0]["row"])
+        self.assertIn("采样生成时间", ms[0]["drawer"])
+        mf = run_okx_case("midFreshHistory")
+        self.assertIn("预测 +0.0100%", mf[0]["row"])
+        self.assertIn("正常", mf[0]["row"])
+        mss = run_okx_case("midStaleSame")
+        self.assertIn("预测 +0.0100%", mss[0]["row"])
+        self.assertNotIn("按当前溢价预计正满", mss[0]["row"])
+        self.assertIn("采样生成时间", mss[0]["drawer"])
+        mc = run_okx_case("midControl")
+        self.assertIn("预测 +0.0100%", mc[0]["row"])
+        self.assertIn("接口返回时间", mc[0]["drawer"])
+        mb = run_okx_case("midBothSeverelyStale")
+        self.assertEqual(mb[0]["kpi"], "0")
+        self.assertIn("数据不足", mb[0]["row"])
+        self.assertIn("严重过期", mb[0]["drawer"])
+        # Scenario simulation remains available when history is valid even though live quote is severely stale.
+        self.assertIn("推演 +0.0100%", mb[0]["simRow"])
+
+        # Cross-venue audit: Bitget fallback ticker with ts < tStartMs must NOT leak stale proxy pNow.
+        js_bg = """
+const start = 1798610400000, end = start + 3600000, now = start + 10000;
+Date.now = () => now;
+const mk = (d) => makeResp(d, 200);
+invalidateExchangeCache();
+globalThis.fetch = async (url) => {
+  if (url.includes("/contracts?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", quoteCoin: "USDT", symbolStatus: "normal", fundInterval: "1" }] });
+  if (url.includes("/current-fund-rate?")) return mk({ requestTime: now, code: "00000", data: [{ symbol: "BTCUSDT", fundingRateInterval: "1", nextUpdate: end, minFundingRate: "-0.02", maxFundingRate: "0.02" }] });
+  if (url.includes("/ticker?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", markPrice: "120", indexPrice: "100", ts: String(start - 5000) }] });
+  if (url.includes("/v3/market/candles")) return makeResp({}, 500);
+  if (url.includes("history-mark-candles") || url.includes("history-index-candles")) return mk({ code: "00000", data: [] });
+  return mk({ code: "00000", data: [] });
+};
+const bg = await fetchExchange("bitget", "BTC");
+emit({ pNowIsNaN: Number.isNaN(bg.pNow), awaiting: bg.awaitingPeriodData, isProxy: bg.isProxy });
+"""
+        bg_out = run_js_harness(js_bg)
+        self.assertTrue(bg_out["pNowIsNaN"])
+        self.assertTrue(bg_out["awaiting"])
+        self.assertTrue(bg_out["isProxy"])
+
+    def test_r5_3_partial_data_recovery_retains_retry(self) -> None:
+        """P1: lateData partial recovery at T+66s keeps final retry without resetting attempts and recovers at T+126s."""
+        def run_late(scenario: str) -> list:
+            js = r"""
+const T = 1797854400000, H = 3600000, scenario = "CASE";
+let dt = -55000, npi = 0;
+Date.now = () => T + dt;
+const out = [];
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "BTWUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "BTWUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  const next = dt < 0 ? T : T + H;
+  if (url.includes("premiumIndex?")) { npi++; return mk({ nextFundingTime: next, interestRate: ".0001", time: Date.now() }); }
+  if (url.includes("premiumIndexKlines?")) {
+    if (dt > 0 && scenario.startsWith("late") && dt < 65000) return mk([]);
+    const a = [];
+    for (let t = Number(url.match(/startTime=(\d+)/)[1]); t <= Date.now() && t < next; t += 60000) {
+      if (scenario !== "lateControl" && scenario.startsWith("late") && dt >= 65000 && dt < 70000 && t === T) continue;
+      if (scenario === "priorOnly" && dt >= 0 && dt < 5000) continue;
+      a.push([t, 0, 0, 0, t < T ? -0.08 : 0, 0, t + 59999]);
+    }
+    return mk(a);
+  }
+  if (url.includes("fundingRate?")) return mk([{ fundingTime: T + 1, fundingRate: "-.02" }]);
+  return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+};
+getEl("symbol-input").value = "BTW";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+for (const w of [1000, 6000, 16000, 36000, 66000, 126000, 180000]) {
+  dt = w;
+  if (scenario === "lateManual" && dt === 126000) getEl("refresh-btn").dispatch("click");
+  else for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let i = 0; i < 40; i++) await tick();
+  out.push({ dt, npi, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+}
+globalThis.__extra = out;
+""".replace("CASE", scenario)
+            return run_app_scenario("", js)["extra"]
+
+        ld = {x["dt"]: x for x in run_late("lateData")}
+        self.assertIn("数据不足", ld[66000]["row"])
+        self.assertEqual(ld[66000]["npi"], 6)
+        self.assertEqual(ld[126000]["npi"], 7)  # final remaining retry fired automatically (NOT reset!)
+        self.assertIn("1h ·", ld[126000]["row"])
+        self.assertIn("预测 +0.0013%", ld[126000]["row"])
+        self.assertEqual(ld[180000]["npi"], 7)  # stopped cleanly after recovery
+
+        lc = {x["dt"]: x for x in run_late("lateControl")}
+        self.assertIn("预测 +0.0013%", lc[66000]["row"])
+        self.assertEqual(lc[180000]["npi"], 6)
+
+        lm = {x["dt"]: x for x in run_late("lateManual")}
+        self.assertIn("预测 +0.0013%", lm[126000]["row"])
+
+        po = {x["dt"]: x for x in run_late("priorOnly")}
+        self.assertIn("等待新周期行情", po[1000]["row"])
+        self.assertIn("预测 +0.0013%", po[6000]["row"])
+
+    def test_r5_4_bar_timestamp_and_close_time_16_cases(self) -> None:
+        """P2: 16 K-line timestamp/close-time validation cases + end-to-end badClose=0."""
+        js = """
+const T = 1797854400000, M = 60000;
+const run = (samples, nowMs, opts = {}) => computeWeightedPremiumState(samples, 1, { tStartMs: T, nowMs, ...opts });
+const cases = {
+  c01_zero: run([{ ts: T, closeTimeMs: 0, p: 0.01 }], T + 200),
+  c02_null: run([{ ts: T, closeTimeMs: null, p: 0.01 }], T + 200),
+  c03_empty: run([{ ts: T, closeTimeMs: "", p: 0.01 }], T + 200),
+  c04_nan: run([{ ts: T, closeTimeMs: NaN, p: 0.01 }], T + 200),
+  c05_neg: run([{ ts: T, closeTimeMs: -1000, p: 0.01 }], T + 200),
+  c06_ltOpen: run([{ ts: T, closeTimeMs: T - 1, p: 0.01 }], T + 200),
+  c07_tooLate: run([{ ts: T, closeTimeMs: T + 120000, p: 0.01 }], T + 60000),
+  c07b_plus60001: run([{ ts: T, closeTimeMs: T + 60001, p: 0.01 }], T + 60000),
+  c08_secUnitsClose: run([{ ts: T, closeTimeMs: Math.floor(T / 1000) + 59, p: 0.01 }], T + 200),
+  c08b_secUnitsTs: run([{ ts: Math.floor(T / 1000), closeTimeMs: Math.floor(T / 1000) + 59, p: 0.01 }], T + 200),
+  c09_59999_before: run([{ ts: T, closeTimeMs: T + 59999, p: 0.01 }], T + 59998),
+  c09_59999_at: run([{ ts: T, closeTimeMs: T + 59999, p: 0.01 }], T + 59999),
+  c10_60000_before: run([{ ts: T, closeTimeMs: T + 60000, p: 0.01 }], T + 59999),
+  c10_60000_at: run([{ ts: T, closeTimeMs: T + 60000, p: 0.01 }], T + 60000),
+  c11_confirmedFalse: run([{ ts: T, closeTimeMs: T + 59999, confirmed: false, p: 0.01 }], T + 120000),
+  c12_futureUnstarted: run([{ ts: T + M, closeTimeMs: T + 2 * M - 1, p: 0.05 }], T + 30000),
+  c13_startedUnclosed: run([{ ts: T, closeTimeMs: T + 59999, p: 0.02 }], T + 30000),
+  c14_settleBefore: run([{ ts: T + 59 * M, closeTimeMs: T + 60 * M, p: 0.01 }], T + 60 * M - 1),
+  c14_settleAfter: run([{ ts: T + 59 * M, closeTimeMs: T + 60 * M, p: 0.01 }], T + 60 * M),
+  c15_gateCloseBefore: run([{ ts: T + M, p: 0.01 }, { ts: T + 2 * M, p: 0.09 }], T + 30000, { windowMode: "end_inclusive", sampleTimeKind: "bar_close" }),
+  c15_gateCloseAt: run([{ ts: T + M, p: 0.01 }], T + M, { windowMode: "end_inclusive", sampleTimeKind: "bar_close" }),
+  c16_okxSampleTs: run([{ ts: T + 1000, p: 0.01 }, { ts: T + 45000, p: 0.02 }], T + 30000, { windowMode: "start_inclusive", sampleTimeKind: "sample_ts" }),
+};
+const summary = Object.fromEntries(Object.entries(cases).map(([k, v]) => [k, {
+  obs: v.observedCount, prov: v.provisionalPremium, provTs: v.provisionalTs,
+  invalidClose: v.invalidCloseTimeCount, invalidTs: v.invalidTimestampCount,
+}]));
+emit(summary);
+"""
+        s = run_js_harness(js)
+        for k in ("c01_zero", "c02_null", "c03_empty", "c04_nan", "c05_neg", "c06_ltOpen", "c08_secUnitsClose"):
+            self.assertEqual(s[k]["obs"], 0, k)
+            self.assertEqual(s[k]["invalidClose"], 1, k)
+            self.assertEqual(s[k]["prov"], 0.01, k)
+        for k in ("c07_tooLate", "c07b_plus60001"):
+            self.assertEqual(s[k]["obs"], 1, k)  # fell back to canonical T + 60000
+            self.assertEqual(s[k]["invalidClose"], 1, k)
+        self.assertEqual(s["c08b_secUnitsTs"]["obs"], 0)
+        self.assertEqual(s["c08b_secUnitsTs"]["invalidTs"], 1)
+        self.assertEqual(s["c09_59999_before"]["obs"], 0)
+        self.assertEqual(s["c09_59999_at"]["obs"], 1)
+        self.assertEqual(s["c09_59999_at"]["invalidClose"], 0)
+        self.assertEqual(s["c10_60000_before"]["obs"], 0)
+        self.assertEqual(s["c10_60000_at"]["obs"], 1)
+        self.assertEqual(s["c10_60000_at"]["invalidClose"], 0)
+        self.assertEqual(s["c11_confirmedFalse"]["obs"], 0)
+        self.assertEqual(s["c11_confirmedFalse"]["prov"], 0.01)
+        self.assertEqual(s["c12_futureUnstarted"]["obs"], 0)
+        self.assertIsNone(s["c12_futureUnstarted"]["prov"])
+        self.assertEqual(s["c13_startedUnclosed"]["obs"], 0)
+        self.assertEqual(s["c13_startedUnclosed"]["prov"], 0.02)
+        self.assertEqual(s["c14_settleBefore"]["obs"], 0)
+        self.assertEqual(s["c14_settleAfter"]["obs"], 1)
+        self.assertEqual(s["c15_gateCloseBefore"]["obs"], 0)
+        self.assertEqual(s["c15_gateCloseBefore"]["prov"], 0.01)  # T+2M future bar excluded!
+        self.assertEqual(s["c15_gateCloseAt"]["obs"], 1)
+        self.assertEqual(s["c16_okxSampleTs"]["obs"], 0)
+        self.assertEqual(s["c16_okxSampleTs"]["prov"], 0.01)  # T+45s future sample excluded!
+
+    def test_r5_5_audit_r1_medium_fixes_regression(self) -> None:
+        """Audit R1 MEDIUM-1..4 + 4h->4h multi-period 503 retry-to-degrade regression tests."""
+        # MEDIUM-1 & MEDIUM-3: twap_series at tEndMs uses bar_close (not bar_open), so 60th bar is kept on
+        # Bybit/Binance(+60000)/Aster(+60000)/Gate-proxy/Bitget-proxy without leaking stale ticker premiums;
+        # Bitget proxy rejects missing/malformed/seconds tk.ts.
+        js_m1_m3 = """
+const start = 1798610400000, end = start + 3600000, now = end + 5000;
+Date.now = () => now;
+const mk = (d) => makeResp(d, 200);
+invalidateExchangeCache();
+globalThis.fetch = async (url) => {
+  if (url.includes("bybit.com") && url.includes("instruments-info")) return mk({ retCode: 0, result: { list: [{ symbol: "BTCUSDT", status: "Trading", contractType: "LinearPerpetual", quoteCoin: "USDT", fundingInterval: "60", upperFundingRate: "0.02", lowerFundingRate: "-0.02" }] } });
+  if (url.includes("bybit.com") && url.includes("tickers")) return mk({ time: now, retCode: 0, result: { list: [{ symbol: "BTCUSDT", nextFundingTime: String(end) }] } });
+  if (url.includes("bybit.com") && url.includes("premium-index-price-kline")) return mk({ retCode: 0, result: { list: Array.from({ length: 60 }, (_, i) => [String(start + i * 60000), "0", "0", "0", "0.004"]).reverse() } });
+  if (url.includes("bybit.com") && url.includes("funding/history")) return mk({ retCode: 0, result: { list: [] } });
+  if (url.includes("fapi.binance.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("fapi.binance.com/fapi/v1/exchangeInfo")) return mk({ symbols: [{ symbol: "BTCUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fapi.binance.com/fapi/v1/fundingInfo")) return mk([{ symbol: "BTCUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: "0.02", adjustedFundingRateFloor: "-0.02" }]);
+  if (url.includes("fapi.binance.com/fapi/v1/premiumIndex?")) return mk({ nextFundingTime: end, interestRate: "0.0001", time: now });
+  if (url.includes("fapi.binance.com/fapi/v1/premiumIndexKlines")) return mk(Array.from({ length: 60 }, (_, i) => [start + i * 60000, "0", "0", "0", "0.003", "0", start + (i + 1) * 60000]));
+  if (url.includes("fapi.binance.com/fapi/v1/fundingRate?")) return mk([]);
+  if (url.includes("fapi.asterdex.com/fapi/v1/time")) return mk({ serverTime: now });
+  if (url.includes("fapi.asterdex.com/fapi/v1/exchangeInfo")) return mk({ symbols: [{ symbol: "BTCUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fapi.asterdex.com/fapi/v1/fundingInfo")) return mk([{ symbol: "BTCUSDT", fundingIntervalHours: 1, fundingFeeCap: 0.02, fundingFeeFloor: -0.02 }]);
+  if (url.includes("fapi.asterdex.com/fapi/v1/premiumIndex?")) return mk({ nextFundingTime: end, interestRate: "0.0001", time: now });
+  if (url.includes("fapi.asterdex.com/fapi/v1/premiumIndexKlines")) return mk(Array.from({ length: 60 }, (_, i) => [start + i * 60000, "0", "0", "0", "0.002", "0", start + (i + 1) * 60000]));
+  if (url.includes("fapi.asterdex.com/fapi/v1/fundingRate?")) return mk([]);
+  if (url.includes("gateio.ws") && url.endsWith("/contracts")) return mk([{ name: "BTC_USDT", status: "trading" }]);
+  if (url.includes("gateio.ws") && url.endsWith("/BTC_USDT")) return mk({ name: "BTC_USDT", funding_interval: 3600, funding_next_apply: end / 1000, funding_rate_limit: 0.02, interest_rate: "0.0003", mark_price: "150", index_price: "100" });
+  if (url.includes("gateio.ws") && url.includes("premium_index")) return makeResp({}, 500);
+  if (url.includes("gateio.ws") && url.includes("candlesticks")) return mk(Array.from({ length: 60 }, (_, i) => ({ t: Math.floor((start + i * 60000) / 1000), c: "100" })));
+  if (url.includes("gateio.ws") && url.includes("funding_rate")) return mk([]);
+  if (url.includes("bitget.com") && url.includes("/contracts?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", quoteCoin: "USDT", symbolStatus: "normal", fundInterval: "1" }] });
+  if (url.includes("bitget.com") && url.includes("/current-fund-rate?")) return mk({ requestTime: now, code: "00000", data: [{ symbol: "BTCUSDT", fundingRateInterval: "1", nextUpdate: end, minFundingRate: "-0.02", maxFundingRate: "0.02" }] });
+  if (url.includes("bitget.com") && url.includes("/ticker?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", markPrice: "150", indexPrice: "100", ts: String(start + 1000) }] });
+  if (url.includes("bitget.com") && url.includes("/v3/market/candles")) return makeResp({}, 500);
+  if (url.includes("bitget.com") && (url.includes("history-mark-candles") || url.includes("history-index-candles"))) return mk({ code: "00000", data: Array.from({ length: 60 }, (_, i) => [String(start + i * 60000), "100", "100", "100", "100"]) });
+  if (url.includes("bitget.com") && url.includes("history-fund-rate")) return mk({ code: "00000", data: [] });
+  return makeResp({}, 404);
+};
+const [by, bn, as, gt, bg] = await Promise.all([
+  fetchExchange("bybit", "BTC"),
+  fetchExchange("binance", "BTC"),
+  fetchExchange("aster", "BTC"),
+  fetchExchange("gate", "BTC"),
+  fetchExchange("bitget", "BTC"),
+]);
+// Bitget bad tk.ts matrix when proxy candles are empty
+const badTsCases = [undefined, null, "", "0", String(Math.floor(start / 1000)), "abc"];
+const bgBadTs = [];
+for (const badTs of badTsCases) {
+  invalidateExchangeCache("bitget");
+  globalThis.fetch = async (url) => {
+    if (url.includes("/contracts?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", quoteCoin: "USDT", symbolStatus: "normal", fundInterval: "1" }] });
+    if (url.includes("/current-fund-rate?")) return mk({ requestTime: now, code: "00000", data: [{ symbol: "BTCUSDT", fundingRateInterval: "1", nextUpdate: end, minFundingRate: "-0.02", maxFundingRate: "0.02" }] });
+    if (url.includes("/ticker?")) {
+      const row = { symbol: "BTCUSDT", markPrice: "120", indexPrice: "100" };
+      if (badTs !== undefined) row.ts = badTs;
+      return mk({ code: "00000", data: [row] });
+    }
+    if (url.includes("/v3/market/candles")) return makeResp({}, 500);
+    return mk({ code: "00000", data: [] });
+  };
+  const r = await fetchExchange("bitget", "BTC");
+  bgBadTs.push({ badTs: String(badTs), pNowIsNaN: Number.isNaN(r.pNow), src: r.pNowSource });
+}
+emit({ by, bn, as, gt, bg, bgBadTs });
+"""
+        m = run_js_harness(js_m1_m3)
+        for key, expected_p in (("by", 0.004), ("bn", 0.003), ("as", 0.002), ("gt", 0.0), ("bg", 0.0)):
+            self.assertAlmostEqual(m[key]["pNow"], expected_p, places=12, msg=key)
+            self.assertEqual(m[key]["premiumTimestampKind"], "bar_close", key)
+            self.assertEqual(m[key]["pNowSource"], "latest_confirmed", key)
+        for item in m["bgBadTs"]:
+            self.assertTrue(item["pNowIsNaN"], item["badTs"])
+            self.assertEqual(item["src"], "unavailable", item["badTs"])
+
+        # MEDIUM-2: Cold-start HTTP 503 on fundingRate schedules recovery tracker and resolves stale 4h -> 1h
+        act_cold_503 = """
+const T = 1797854400000, H = 3600000;
+let dt = 1000, npi = 0;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "CLDUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "CLDUSDT", fundingIntervalHours: dt < 20000 ? 4 : 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) { npi++; return mk({ nextFundingTime: T + H, interestRate: ".0001", time: Date.now() }); }
+  if (url.includes("premiumIndexKlines?")) {
+    const rows = [];
+    for (let t = Number(url.match(/startTime=(\\d+)/)[1]); t <= Date.now() && t < T + H; t += 60000) {
+      rows.push([t, 0, 0, 0, t < T ? -0.08 : 0, 0, t + 59999]);
+    }
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) {
+    if (dt < 10000) return { ok: false, status: 503, headers: { get() { return null; } }, async json() { return {}; } };
+    return mk([{ fundingTime: T + 1, fundingRate: "-.02" }]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "CLD";
+getEl("search-form").dispatch("submit");
+const trace = [];
+for (const w of [1000, 6000, 16000, 36000, 66000]) {
+  dt = w;
+  if (w > 1000) for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let i = 0; i < 40; i++) await tick();
+  trace.push({ dt, npi, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+}
+globalThis.__extra = trace;
+"""
+        c503 = run_app_scenario("", act_cold_503)["extra"]
+        self.assertEqual(c503[0]["kpi"], "0")
+        self.assertIn("历史核验降级", c503[0]["row"])
+        self.assertGreater(c503[-1]["npi"], 1)
+        self.assertIn("1h ·", c503[-1]["row"])
+        self.assertIn("预测 +0.0013%", c503[-1]["row"])
+        self.assertEqual(c503[-1]["kpi"], "0")
+
+        # MEDIUM-4: Stale older settled response (T - 1h, +1.5%) during rollover from T (-2%) MUST NOT overwrite lastSettled or render 已结算
+        act_stale_settled = """
+const T = 1797854400000, H = 3600000;
+let dt = -55000;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "STSUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "STSUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) {
+    const next = dt < 5000 ? T : dt < 12000 ? T - H : T + H;
+    return mk({ nextFundingTime: next, interestRate: ".0001", time: Date.now() });
+  }
+  if (url.includes("premiumIndexKlines?")) {
+    const rows = [];
+    for (let t = Number(url.match(/startTime=(\\d+)/)[1]); t <= Date.now(); t += 60000) {
+      if (t >= T + H) break;
+      rows.push([t, 0, 0, 0, t < T ? -0.18 : 0, 0, t + 59999]);
+    }
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) {
+    if (dt >= 5000 && dt < 12000) return mk([{ fundingTime: T - H + 1, fundingRate: "0.015" }]);
+    return mk([{ fundingTime: T + 1, fundingRate: "-0.02" }]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "STS";
+getEl("search-form").dispatch("submit");
+const trace = [];
+for (const w of [-55000, 1000, 7000, 17000]) {
+  dt = w;
+  if (w > 0) for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let i = 0; i < 40; i++) await tick();
+  trace.push({ dt, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+}
+globalThis.__extra = trace;
+"""
+        ss = {x["dt"]: x for x in run_app_scenario("", act_stale_settled)["extra"]}
+        self.assertIn("已结算", ss[1000]["row"])
+        self.assertIn("-2.0000%", ss[1000]["row"])
+        self.assertIn("周期参数同步中", ss[7000]["row"])
+        self.assertNotIn("+1.5000%", ss[7000]["row"])
+        self.assertNotIn("已结算", ss[7000]["row"])
+        self.assertEqual(ss[7000]["kpi"], "0")
+        self.assertIn("1h ·", ss[17000]["row"])
+        self.assertIn("上期实结 -2.0000%", ss[17000]["row"])
+
+        # 4h -> 4h multi-period HTTP 503 retries 6 times then degrades cleanly to periodUnverified (kpi=0)
+        act_4to4_503 = """
+const T = 1797854400000, H = 3600000;
+let dt = -55000, npi = 0;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "M53USDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "M53USDT", fundingIntervalHours: 4, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) { npi++; return mk({ nextFundingTime: dt < 0 ? T : T + 12 * H, interestRate: ".0001", time: Date.now() }); }
+  if (url.includes("premiumIndexKlines?")) {
+    const rows = [];
+    const maxEnd = dt < 0 ? T : T + 12 * H;
+    for (let t = Number(url.match(/startTime=(\\d+)/)[1]); t <= Date.now() && t < maxEnd; t += 60000) rows.push([t, 0, 0, 0, -0.08, 0, t + 59999]);
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) {
+    if (dt >= 0) return { ok: false, status: 503, headers: { get() { return null; } }, async json() { return {}; } };
+    return mk([]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "M53";
+getEl("search-form").dispatch("submit");
+const trace = [];
+for (const w of [-55000, 36001000, 36007000, 36017000, 36037000, 36067000, 36127000]) {
+  dt = w;
+  if (w > 0) for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let i = 0; i < 40; i++) await tick();
+  trace.push({ dt, npi, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+}
+globalThis.__extra = trace;
+"""
+        m53 = run_app_scenario("", act_4to4_503)["extra"]
+        self.assertIn("周期参数同步中", m53[1]["row"])
+        self.assertEqual(m53[1]["kpi"], "0")
+        self.assertIn("历史核验降级", m53[-1]["row"])
+        self.assertEqual(m53[-1]["kpi"], "0")
+        self.assertEqual(m53[-1]["npi"], 7)
+
+    def test_r5_6_audit_r2_medium_fixes_regression(self) -> None:
+        """Audit R2 fixes: settled tEndMs exemption, Gate native provisional bar close->start conversion, 503+empty recovery loop, stale_period_regression KPI & Bitget proxy tk.ts lag/end."""
+        # 1. MEDIUM-1: legitimately settled tEndMs on cold start & pre-tick manual refresh must show 已结算 (NOT 周期参数同步中)
+        act_settled_cold = """
+const T = 1797854400000, H = 3600000;
+let dt = 10000;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "STLCUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "STLCUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) return mk({ nextFundingTime: T, interestRate: ".0001", time: Date.now() });
+  if (url.includes("premiumIndexKlines?")) return mk(Array.from({ length: 60 }, (_, i) => [T - H + i * 60000, 0, 0, 0, -0.18, 0, T - H + (i + 1) * 60000 - 1]));
+  if (url.includes("fundingRate?")) return mk([{ fundingTime: T, fundingRate: "-0.02" }]);
+  return mk([]);
+};
+getEl("symbol-input").value = "STLC";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+const coldRow = getEl("matrix-body").children[0].textContent;
+const coldSub = getEl("kpi-capped-sub").textContent;
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+const refreshRow = getEl("matrix-body").children[0].textContent;
+const refreshSub = getEl("kpi-capped-sub").textContent;
+globalThis.__extra = { coldRow, coldSub, refreshRow, refreshSub };
+"""
+        sc = run_app_scenario("", act_settled_cold)["extra"]
+        self.assertIn("已结算", sc["coldRow"])
+        self.assertIn("-2.0000%", sc["coldRow"])
+        self.assertNotIn("周期参数同步中", sc["coldRow"])
+        self.assertIn("不含 1 所上期已结", sc["coldSub"])
+        self.assertIn("已结算", sc["refreshRow"])
+        self.assertNotIn("周期参数同步中", sc["refreshRow"])
+        self.assertIn("不含 1 所上期已结", sc["refreshSub"])
+
+        # Also pre-tick manual refresh after a saved trustedSnap for T
+        act_settled_pretick = """
+const T = 1797854400000, H = 3600000;
+let dt = -50000;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "STLPUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "STLPUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) return mk({ nextFundingTime: T, interestRate: ".0001", time: Date.now() });
+  if (url.includes("premiumIndexKlines?")) return mk(Array.from({ length: 60 }, (_, i) => [T - H + i * 60000, 0, 0, 0, -0.18, 0, T - H + (i + 1) * 60000 - 1]));
+  if (url.includes("fundingRate?")) return mk(dt >= 0 ? [{ fundingTime: T, fundingRate: "-0.02" }] : []);
+  return mk([]);
+};
+getEl("symbol-input").value = "STLP";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+dt = 10000;
+// Manual refresh BEFORE tickCountdowns fires!
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+globalThis.__extra = { row: getEl("matrix-body").children[0].textContent, sub: getEl("kpi-capped-sub").textContent };
+"""
+        sp = run_app_scenario("", act_settled_pretick)["extra"]
+        self.assertIn("已结算", sp["row"])
+        self.assertNotIn("周期参数同步中", sp["row"])
+        self.assertIn("不含 1 所上期已结", sp["sub"])
+
+        # 2. MEDIUM-2 & LOW-2: Gate native provisional bars (k=0 and mid-cycle) + Bitget proxy tk.ts >= tEndMs / severely stale lag
+        js_gate_bg = """
+const start = 1798610400000, end = start + 3600000;
+const mk = (d, httpDate) => makeResp(d, 200, httpDate ? { Date: httpDate } : {});
+// Gate k=0 forming bar
+let now = start + 30000;
+Date.now = () => now;
+invalidateExchangeCache("gate");
+globalThis.fetch = async (url) => {
+  if (url.endsWith("/contracts")) return mk([{ name: "BTC_USDT", status: "trading" }], new Date(now).toUTCString());
+  if (url.endsWith("/BTC_USDT")) return mk({ name: "BTC_USDT", funding_interval: 3600, funding_next_apply: end / 1000, funding_rate_limit: 0.02, interest_rate: "0.0003" }, new Date(now).toUTCString());
+  if (url.includes("premium_index")) return mk([{ t: Math.floor((start + 60000) / 1000), c: "0.004" }], new Date(now).toUTCString());
+  return mk([]);
+};
+const gtK0 = await fetchExchange("gate", "BTC");
+// Gate mid-cycle forming bar beats older closed bar
+now = start + 90000;
+invalidateExchangeCache("gate");
+globalThis.fetch = async (url) => {
+  if (url.endsWith("/contracts")) return mk([{ name: "BTC_USDT", status: "trading" }], new Date(now).toUTCString());
+  if (url.endsWith("/BTC_USDT")) return mk({ name: "BTC_USDT", funding_interval: 3600, funding_next_apply: end / 1000, funding_rate_limit: 0.02, interest_rate: "0.0003" }, new Date(now).toUTCString());
+  if (url.includes("premium_index")) return mk([{ t: Math.floor((start + 60000) / 1000), c: "0.001" }, { t: Math.floor((start + 120000) / 1000), c: "0.009" }], new Date(now).toUTCString());
+  return mk([]);
+};
+const gtMid = await fetchExchange("gate", "BTC");
+// Bitget proxy ticker severely stale (300s) rejected
+now = start + 301000;
+invalidateExchangeCache("bitget");
+globalThis.fetch = async (url) => {
+  if (url.includes("/contracts?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", quoteCoin: "USDT", symbolStatus: "normal", fundInterval: "1" }] });
+  if (url.includes("/current-fund-rate?")) return mk({ requestTime: now, code: "00000", data: [{ symbol: "BTCUSDT", fundingRateInterval: "1", nextUpdate: end, minFundingRate: "-0.02", maxFundingRate: "0.02" }] });
+  if (url.includes("/ticker?")) return mk({ code: "00000", data: [{ symbol: "BTCUSDT", markPrice: "120", indexPrice: "100", ts: String(start + 1000) }] });
+  if (url.includes("/v3/market/candles")) return makeResp({}, 500);
+  return mk({ code: "00000", data: [] });
+};
+const bgStale = await fetchExchange("bitget", "BTC");
+emit({
+  gtK0: { pNow: gtK0.pNow, await: gtK0.awaitingPeriodData, rec: gtK0.recoverableDataGap, src: gtK0.pNowSource },
+  gtMid: { pNow: gtMid.pNow, src: gtMid.pNowSource },
+  bgStale: { pNowIsNaN: Number.isNaN(bgStale.pNow), sevStale: bgStale.isPremiumSeverelyStale, lag: bgStale.premiumLagMs },
+});
+"""
+        gb = run_js_harness(js_gate_bg)
+        self.assertAlmostEqual(gb["gtK0"]["pNow"], 0.004, places=12)
+        self.assertFalse(gb["gtK0"]["await"])
+        self.assertFalse(gb["gtK0"]["rec"])
+        self.assertEqual(gb["gtK0"]["src"], "live_provisional")
+        self.assertAlmostEqual(gb["gtMid"]["pNow"], 0.009, places=12)
+        self.assertEqual(gb["gtMid"]["src"], "live_provisional")
+        self.assertTrue(gb["bgStale"]["pNowIsNaN"])
+        self.assertTrue(gb["bgStale"]["sevStale"])
+        self.assertEqual(gb["bgStale"]["lag"], 300000)
+
+        # 3. MEDIUM-3: cold-start 503 + empty klines keeps 60s low-freq recovery after attempt 6 and recovers at t=246s
+        act_cold_503_empty = """
+const T = 1797854400000, H = 3600000;
+let dt = 1000, npi = 0;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "CEUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "CEUSDT", fundingIntervalHours: dt < 200000 ? 4 : 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) { npi++; return mk({ nextFundingTime: T + H, interestRate: ".0001", time: Date.now() }); }
+  if (url.includes("premiumIndexKlines?")) {
+    if (dt < 200000) return mk([]);
+    const rows = [];
+    for (let t = Number(url.match(/startTime=(\\d+)/)[1]); t <= Date.now() && t < T + H; t += 60000) rows.push([t, 0, 0, 0, t < T ? -0.08 : 0, 0, t + 59999]);
+    return mk(rows);
+  }
+  if (url.includes("fundingRate?")) {
+    if (dt < 200000) return { ok: false, status: 503, headers: { get() { return null; } }, async json() { return {}; } };
+    return mk([{ fundingTime: T + 1, fundingRate: "-.02" }]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "CE";
+getEl("search-form").dispatch("submit");
+const trace = [];
+for (const w of [1000, 6000, 16000, 36000, 66000, 126000, 186000, 246000]) {
+  dt = w;
+  if (w > 1000) for (const it of INTERVALS) if (it.ms === 1000) it.fn();
+  for (let i = 0; i < 40; i++) await tick();
+  trace.push({ dt, npi, kpi: getEl("kpi-capped").textContent, row: getEl("matrix-body").children[0].textContent });
+}
+globalThis.__extra = trace;
+"""
+        ce = run_app_scenario("", act_cold_503_empty)["extra"]
+        self.assertEqual(ce[-2]["npi"], 7)  # exhausted 6 fast retries at 186s
+        self.assertEqual(ce[-1]["npi"], 8)  # 60s low-freq recovery STILL ran at 246s!
+        self.assertIn("1h ·", ce[-1]["row"])
+        self.assertIn("预测 +0.0013%", ce[-1]["row"])
+        self.assertEqual(ce[-1]["kpi"], "0")
+
+        # 4. LOW-1: stale_period_regression without activeTracker clears res.isSettled so KPI subtitle doesn't contradict
+        act_stale_notracker = """
+const T = 1797854400000, H = 3600000;
+let dt = 10000, staleResp = false;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "SPRUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "SPRUSDT", fundingIntervalHours: 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) return mk({ nextFundingTime: staleResp ? T : T + H, interestRate: ".0001", time: Date.now() });
+  if (url.includes("premiumIndexKlines?")) return mk([[staleResp ? T - H : T, 0, 0, 0, 0, 0, (staleResp ? T - H : T) + 59999]]);
+  if (url.includes("fundingRate?")) return mk([{ fundingTime: T + 1, fundingRate: "0.015" }]);
+  return mk([]);
+};
+getEl("symbol-input").value = "SPR";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+staleResp = true;
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+globalThis.__extra = { row: getEl("matrix-body").children[0].textContent, sub: getEl("kpi-capped-sub").textContent };
+"""
+        sr = run_app_scenario("", act_stale_notracker)["extra"]
+        self.assertIn("周期参数同步中", sr["row"])
+        self.assertNotIn("不含 1 所上期已结", sr["sub"])
+
+    def test_r5_7_audit_r3_closure_fixes(self) -> None:
+        """Audit R3 closed tickets: MEDIUM-1 (isAwaitingDataOnly past tEndMs), LOW-1 (isParamConflict settled cleanup), LOW-2 (drawer dedup)."""
+        # 1. MEDIUM-1 (math.js): stale_period_regression & period_param_changed_same_end run before window_already_ended
+        js_math = """
+const T = 1797854400000, H = 3600000;
+const base = {
+  exchangeNowMs: T + 10000,
+  previousTEndMs: T,
+  previousTStartMs: T - 4 * H,
+  previousIntervalHours: 4,
+  previousIntervalSource: "fundingInfo",
+  intervalSource: "fundingInfo",
+  allowSameEnd: true,
+  requireReliableIntervalSource: true,
+  requireActiveWindow: true,
+};
+emit({
+  sameEndParamChange: validatePeriodConsistency({ ...base, tStartMs: T - H, tEndMs: T, intervalHours: 1 }),
+  staleRegression: validatePeriodConsistency({ ...base, tStartMs: T - 2 * H, tEndMs: T - H, intervalHours: 1 }),
+  sameEndUnchanged: validatePeriodConsistency({ ...base, tStartMs: T - 4 * H, tEndMs: T, intervalHours: 4 }),
+});
+"""
+        mr = run_js_harness(js_math)
+        self.assertEqual(mr["sameEndParamChange"]["code"], "period_param_changed_same_end")
+        self.assertEqual(mr["staleRegression"]["code"], "stale_period_regression")
+        self.assertEqual(mr["sameEndUnchanged"]["code"], "window_already_ended")
+
+        # 2. MEDIUM-1 (app.js): isAwaitingDataOnly tracker (previousFundingTime=null) past tEndMs rejects stale old settled period via trustedSnap.tEndMs
+        act_awaiting_stale = """
+const T = 1797854400000, H = 3600000;
+let dt = -50000, mode = "await";
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "AWSTUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "AWSTUSDT", fundingIntervalHours: mode === "await" ? 4 : 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) return mk({ nextFundingTime: mode === "stale" ? T - H : T, interestRate: ".0001", time: Date.now() });
+  if (url.includes("premiumIndexKlines?")) {
+    if (mode === "await") return mk([]);
+    const start = mode === "stale" ? T - 2 * H : T - H;
+    return mk(Array.from({ length: 60 }, (_, i) => [start + i * 60000, 0, 0, 0, -0.05, 0, start + (i + 1) * 60000 - 1]));
+  }
+  if (url.includes("fundingRate?")) {
+    if (mode === "stale") return mk([{ fundingTime: T - H, fundingRate: "-0.015" }]);
+    if (mode === "same_end_changed") return mk([{ fundingTime: T, fundingRate: "-0.018" }]);
+    return mk([{ fundingTime: T - 4 * H, fundingRate: "0.001" }]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "AWST";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+dt = 10000;
+mode = "stale";
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+const staleRow = getEl("matrix-body").children[0].textContent;
+const staleSub = getEl("kpi-capped-sub").textContent;
+getEl("matrix-body").children[0].dispatch("click");
+await tick();
+const staleDrawer = getEl("matrix-body").children[1].textContent;
+globalThis.__extra = { staleRow, staleSub, staleDrawer };
+"""
+        aw_st = run_app_scenario("", act_awaiting_stale)["extra"]
+        self.assertIn("周期参数同步中", aw_st["staleRow"])
+        self.assertNotIn("已结算", aw_st["staleRow"])
+        self.assertNotIn("不含 1 所上期已结", aw_st["staleSub"])
+        self.assertIn("旧周期记录", aw_st["staleDrawer"])
+
+        # 3. MEDIUM-1 + LOW-1 (app.js): isAwaitingDataOnly past tEndMs + same-end 4h->1h change with isSettled=true
+        act_same_end_conflict = """
+const T = 1797854400000, H = 3600000;
+let dt = -50000, mode = "await";
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "SECFUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "SECFUSDT", fundingIntervalHours: mode === "await" ? 4 : 1, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) return mk({ nextFundingTime: mode === "next" ? T + H : T, interestRate: ".0001", time: Date.now() });
+  if (url.includes("premiumIndexKlines?")) {
+    if (mode === "await") return mk([]);
+    const start = mode === "next" ? T : T - H;
+    const len = mode === "next" ? 1 : 60;
+    return mk(Array.from({ length: len }, (_, i) => [start + i * 60000, 0, 0, 0, -0.05, 0, start + (i + 1) * 60000 - 1]));
+  }
+  if (url.includes("fundingRate?")) {
+    if (mode === "same_end_changed" || mode === "next") return mk([{ fundingTime: T, fundingRate: "-0.018" }]);
+    return mk([{ fundingTime: T - 4 * H, fundingRate: "0.001" }]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "SECF";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+dt = 10000;
+mode = "same_end_changed";
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+const cfRow = getEl("matrix-body").children[0].textContent;
+const cfSub = getEl("kpi-capped-sub").textContent;
+getEl("matrix-body").children[0].dispatch("click");
+await tick();
+const cfDrawer = getEl("matrix-body").children[1].textContent;
+// Advance to valid next period to verify conflicting -0.018 settled record was NOT persisted by canAcceptSettledRecord
+dt = 65000;
+mode = "next";
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+const nextRow = getEl("matrix-body").children[0].textContent;
+globalThis.__extra = { cfRow, cfSub, cfDrawer, nextRow };
+"""
+        cf = run_app_scenario("", act_same_end_conflict)["extra"]
+        self.assertIn("周期参数同步中", cf["cfRow"])
+        self.assertNotIn("已结算", cf["cfRow"])
+        self.assertNotIn("不含 1 所上期已结", cf["cfSub"])
+        self.assertIn("结算时刻未变但周期参数或起点已变化", cf["cfDrawer"])
+        self.assertNotIn("上一期已确认结算", cf["cfDrawer"])
+        self.assertNotIn("-1.8000%", cf["nextRow"])
+
+        # 4. LOW-1 (app.js): manual refresh before tEndMs (non-awaiting path) with same-end 4h->1h conflict also clears settled fields
+        act_param_conflict_direct = """
+const T = 1797854400000, H = 3600000;
+let dt = -50000, flipped = false;
+Date.now = () => T + dt;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (!url.includes("fapi.binance.com")) return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+  if (url.endsWith("/time")) return mk({ serverTime: Date.now() });
+  if (url.includes("exchangeInfo")) return mk({ symbols: [{ symbol: "PCL1USDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT" }] });
+  if (url.includes("fundingInfo")) return mk([{ symbol: "PCL1USDT", fundingIntervalHours: flipped ? 1 : 4, adjustedFundingRateCap: ".02", adjustedFundingRateFloor: "-.02" }]);
+  if (url.includes("premiumIndex?")) return mk({ nextFundingTime: T, interestRate: ".0001", time: Date.now() });
+  if (url.includes("premiumIndexKlines?")) {
+    const start = flipped ? T - H : T - 4 * H;
+    const len = flipped ? 60 : 239;
+    return mk(Array.from({ length: len }, (_, i) => [start + i * 60000, 0, 0, 0, -0.02, 0, start + (i + 1) * 60000 - 1]));
+  }
+  if (url.includes("fundingRate?")) {
+    return mk(flipped ? [{ fundingTime: T, fundingRate: "-0.019" }] : [{ fundingTime: T - 4 * H, fundingRate: "0.001" }]);
+  }
+  return mk([]);
+};
+getEl("symbol-input").value = "PCL1";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+dt = 10000;
+flipped = true;
+getEl("refresh-btn").dispatch("click");
+for (let i = 0; i < 40; i++) await tick();
+globalThis.__extra = { row: getEl("matrix-body").children[0].textContent, sub: getEl("kpi-capped-sub").textContent };
+"""
+        pc1 = run_app_scenario("", act_param_conflict_direct)["extra"]
+        self.assertIn("周期参数同步中", pc1["row"])
+        self.assertNotIn("不含 1 所上期已结", pc1["sub"])
+
+        # 5. LOW-2 (app.js): OKX stale live premium drawer deduplicates "溢价数据滞后" note (no double banner)
+        act_okx_dedup = """
+const start = 1797854400000, end = start + 3600000;
+const now = start + 30 * 60000 + 2000;
+Date.now = () => now;
+globalThis.fetch = async (url) => {
+  const mk = (d) => ({ ok: true, status: 200, headers: { get() { return null; } }, async json() { return d; } });
+  if (url.includes("okx.com/api/v5/public/time")) return mk({ code: "0", data: [{ ts: String(now) }] });
+  if (url.includes("okx.com/api/v5/public/funding-rate?")) return mk({ code: "0", data: [{ instId: "OKDD-USDT-SWAP", fundingTime: String(end), prevFundingTime: String(start), nextFundingTime: String(end + 3600000), minFundingRate: "-0.01", maxFundingRate: "0.01", interestRate: "0.0001", premium: "0.001", method: "current_period", formulaType: "withRate", ts: String(now - 90000) }] });
+  if (url.includes("okx.com/api/v5/public/premium-history")) return mk({ code: "0", data: Array.from({ length: 29 }, (_, i) => ({ ts: String(start + i * 60000 + 1000), premium: "0.001" })) });
+  return { ok: false, status: 404, headers: { get() { return null; } }, async json() { return {}; } };
+};
+getEl("symbol-input").value = "OKDD";
+getEl("search-form").dispatch("submit");
+for (let i = 0; i < 40; i++) await tick();
+const okxIdx = getEl("matrix-body").children.findIndex((r) => r.dataset && r.dataset.exchangeId === "okx");
+getEl("matrix-body").children[okxIdx].dispatch("click");
+await tick();
+const okxDrawer = getEl("matrix-body").children[okxIdx + 1].textContent;
+globalThis.__extra = {
+  dataStaleCount: (okxDrawer.match(/溢价数据滞后/g) || []).length,
+  staleCount: (okxDrawer.match(/溢价滞后/g) || []).length,
+  hasBanner: okxDrawer.includes("实时溢价时间戳距今 90.0s"),
+  rowText: getEl("matrix-body").children[okxIdx].textContent,
+  drawer: okxDrawer,
+};
+"""
+        od = run_app_scenario("", act_okx_dedup)["extra"]
+        self.assertTrue(od["hasBanner"], od["drawer"])
+        self.assertEqual(od["dataStaleCount"], 0, od["drawer"])
+        self.assertEqual(od["staleCount"], 1, od["drawer"])
+
+
 class TestStaticZeroBuildGuard(unittest.TestCase):
     def test_static_pages_layout_preserved(self) -> None:
         for rel in ("index.html", "styles.css", "js/math.js", "js/exchanges.js", "js/svg.js", "js/app.js"):
@@ -3062,17 +4043,17 @@ class TestStaticZeroBuildGuard(unittest.TestCase):
         self.assertFalse((REPO_ROOT / "package.json").exists(), "Zero-build static repo must not add package.json")
         html = (REPO_ROOT / "index.html").read_text(encoding="utf-8")
         self.assertIn('type="module"', html)
-        self.assertIn("./js/app.js?v=20261230-4", html)
-        self.assertIn("./styles.css?v=20261230-4", html)
+        self.assertIn("./js/app.js?v=20261230-5", html)
+        self.assertIn("./styles.css?v=20261230-5", html)
         app_js = (REPO_ROOT / "js" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('./math.js?v=20261230-4', app_js)
-        self.assertIn('./exchanges.js?v=20261230-4', app_js)
-        self.assertIn('./svg.js?v=20261230-4', app_js)
+        self.assertIn('./math.js?v=20261230-5', app_js)
+        self.assertIn('./exchanges.js?v=20261230-5', app_js)
+        self.assertIn('./svg.js?v=20261230-5', app_js)
         exchanges_js = (REPO_ROOT / "js" / "exchanges.js").read_text(encoding="utf-8")
-        self.assertIn('./math.js?v=20261230-4', exchanges_js)
+        self.assertIn('./math.js?v=20261230-5', exchanges_js)
         svg_js = (REPO_ROOT / "js" / "svg.js").read_text(encoding="utf-8")
-        self.assertIn('./math.js?v=20261230-4', svg_js)
-        self.assertNotIn("20261230-3", html + app_js + exchanges_js + svg_js)
+        self.assertIn('./math.js?v=20261230-5', svg_js)
+        self.assertNotIn("20261230-4", html + app_js + exchanges_js + svg_js)
         self.assertNotIn('symbol: "INIT"', app_js)
         self.assertNotIn('|| "INIT"', app_js)
         self.assertNotIn("大概率锁定", app_js)

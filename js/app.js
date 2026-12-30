@@ -7,17 +7,18 @@ import {
   formatOneSidedBoundPct,
   getCriticalDigits,
   getFundingLimitStatus,
+  isReliableIntervalSource,
   roundBoundPct,
   roundCriticalPct,
   validatePeriodConsistency,
-} from "./math.js?v=20261230-4";
+} from "./math.js?v=20261230-5";
 import {
   EXCHANGE_ORDER,
   fetchExchange,
   invalidateExchangeCache,
   normalizeBaseSymbol,
-} from "./exchanges.js?v=20261230-4";
-import { renderPremiumSvg } from "./svg.js?v=20261230-4";
+} from "./exchanges.js?v=20261230-5";
+import { renderPremiumSvg } from "./svg.js?v=20261230-5";
 
 const HOT_SYMBOLS = ["INIT", "BTC", "PEPE", "TRUMP", "ETH", "SOL", "DOGE", "ENA"];
 const RECENT_KEY = "fcp_recent_symbols_v1";
@@ -42,6 +43,8 @@ const state = {
   retrying: new Set(), // exchange ids currently retrying individually
   inFlightExchanges: new Set(), // exchange ids with ANY active fetch (runSearch or retryExchange)
   rolloverTrackers: new Map(), // id -> { exchangeId, symbol, previousFundingTime, previousIntervalHours, attempts, lastAttemptMs, nextRetryMs, inFlight, completed, exhausted, stopAutoRetry, reason, lastSettled, isPeriodSyncOnly }
+  trustedPeriods: new Map(), // `${id}|${symbol}|${contract}` -> { exchangeId, symbol, contract, intervalHours, tStartMs, tEndMs, confirmedAtMs, intervalSource, lastSettledTimeMs, clockOffsetMs }
+  latestTrustedContract: new Map(), // `${id}|${symbol}` -> contract
   lastSettledByExchange: new Map(), // id -> { fundingTime, tEndMs, fundingRate, intervalHours }
   expanded: new Set(), // expanded exchange ids
   chartModes: new Map(), // id -> "zoom" | "full"
@@ -152,29 +155,136 @@ function isPermanentExitResult(res) {
   );
 }
 
+function trustedPeriodKey(id, sym, contract) {
+  return `${id}|${sym}|${contract}`;
+}
+
+function getTrustedPeriod(id, sym, contract = null) {
+  if (!id || !sym) return null;
+  if (contract) {
+    return state.trustedPeriods.get(trustedPeriodKey(id, sym, contract)) || null;
+  }
+  const latestContract = state.latestTrustedContract.get(`${id}|${sym}`);
+  if (!latestContract) return null;
+  return state.trustedPeriods.get(trustedPeriodKey(id, sym, latestContract)) || null;
+}
+
+function saveTrustedPeriod(id, sym, res) {
+  if (!id || !sym || !res || res.status !== "ok" || !res.contract) return;
+  if (isPermanentExitResult(res) || res.periodSyncing || res.periodUnverified) return;
+  const intervalSource = res.paramSources?.intervalHours ?? null;
+  if (!isReliableIntervalSource(intervalSource)) return;
+  if (
+    !Number.isFinite(res.tStartMs) ||
+    !Number.isFinite(res.tEndMs) ||
+    !Number.isFinite(res.intervalHours) ||
+    res.intervalHours <= 0
+  ) {
+    return;
+  }
+  const key = trustedPeriodKey(id, sym, res.contract);
+  const existing = state.trustedPeriods.get(key);
+  const lastSettledTimeMs = Number.isFinite(res.latestSettledTimeMs)
+    ? res.latestSettledTimeMs
+    : (existing?.lastSettledTimeMs ?? null);
+  state.trustedPeriods.set(key, {
+    exchangeId: id,
+    symbol: sym,
+    contract: res.contract,
+    intervalHours: res.intervalHours,
+    tStartMs: res.tStartMs,
+    tEndMs: res.tEndMs,
+    confirmedAtMs: getResultExchangeNowMs(res),
+    intervalSource,
+    lastSettledTimeMs,
+    clockOffsetMs: Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0,
+  });
+  state.latestTrustedContract.set(`${id}|${sym}`, res.contract);
+}
+
+function isParamConflictCode(code) {
+  return (
+    code === "invalid_period_params" ||
+    code === "invalid_clock" ||
+    code === "invalid_limits" ||
+    code === "invalid_interest" ||
+    code === "period_span_mismatch" ||
+    code === "unreliable_interval_source" ||
+    code === "window_in_future" ||
+    code === "stale_period_regression" ||
+    code === "period_param_changed_same_end" ||
+    code === "period_overlap_conflict" ||
+    code === "latest_settlement_mismatch" ||
+    code === "multi_period_grid_mismatch" ||
+    code === "settlement_history_unavailable"
+  );
+}
+
 function evaluateRolloverReadiness(res, prevFundingTime = null, options = false) {
   const opts = typeof options === "boolean" ? { isPeriodSyncOnly: options } : (options || {});
   const isPeriodSyncOnly = Boolean(opts.isPeriodSyncOnly);
   const isAwaitingDataOnly = Boolean(opts.isAwaitingDataOnly);
+  const trustedSnap = opts.trustedSnap || null;
   if (isPermanentExitResult(res)) {
-    return { permanentExit: true, valid: false, periodTimeConfirmed: false, periodParamsConfirmed: false, periodMarketDataReady: false, reason: null, code: "permanent_exit" };
+    return {
+      permanentExit: true,
+      valid: false,
+      periodTimeConfirmed: false,
+      periodParamsConfirmed: false,
+      periodMarketDataReady: false,
+      intervalChanged: false,
+      reason: null,
+      code: "permanent_exit",
+    };
   }
   if (!res || res.status !== "ok") {
-    return { permanentExit: false, valid: false, periodTimeConfirmed: false, periodParamsConfirmed: false, periodMarketDataReady: false, reason: null, code: "fetch_error" };
+    return {
+      permanentExit: false,
+      valid: false,
+      periodTimeConfirmed: false,
+      periodParamsConfirmed: false,
+      periodMarketDataReady: false,
+      intervalChanged: false,
+      reason: null,
+      code: "fetch_error",
+    };
   }
-  const hasPrev = Number.isFinite(prevFundingTime) && !isPeriodSyncOnly;
+  const hasRolloverPrev = Number.isFinite(prevFundingTime) && !isPeriodSyncOnly;
+  const useTrustedSameEnd = !hasRolloverPrev && Boolean(trustedSnap);
+  const comparePrevFundingTime = hasRolloverPrev
+    ? prevFundingTime
+    : useTrustedSameEnd
+      ? trustedSnap.tEndMs
+      : null;
+  const prevIntervalHours =
+    Number.isFinite(trustedSnap?.intervalHours)
+      ? trustedSnap.intervalHours
+      : Number.isFinite(opts.previousIntervalHours)
+        ? opts.previousIntervalHours
+        : null;
+  const intervalChanged =
+    Number.isFinite(prevIntervalHours) &&
+    Number.isFinite(res.intervalHours) &&
+    Math.abs(res.intervalHours - prevIntervalHours) > 1e-6;
   const requireReliableIntervalSource =
     typeof opts.requireReliableIntervalSource === "boolean"
       ? opts.requireReliableIntervalSource
-      : hasPrev || isPeriodSyncOnly;
-  const requireActiveWindow = hasPrev || isPeriodSyncOnly || isAwaitingDataOnly;
+      : true;
+  const requireActiveWindow = hasRolloverPrev || isPeriodSyncOnly || isAwaitingDataOnly;
   const consistency = validatePeriodConsistency({
     tStartMs: res.tStartMs,
     tEndMs: res.tEndMs,
     intervalHours: res.intervalHours,
     exchangeNowMs: getResultExchangeNowMs(res),
-    previousFundingTime: hasPrev ? prevFundingTime : null,
+    previousFundingTime: comparePrevFundingTime,
+    previousIntervalHours: prevIntervalHours,
+    previousTStartMs: trustedSnap?.tStartMs ?? null,
+    previousTEndMs: trustedSnap?.tEndMs ?? (hasRolloverPrev ? prevFundingTime : null),
+    previousIntervalSource: trustedSnap?.intervalSource ?? null,
     latestSettledTimeMs: res.latestSettledTimeMs ?? null,
+    latestSettledStatus: res.latestSettledStatus ?? null,
+    isSettled: Boolean(res.isSettled && Number.isFinite(res.settledFundingRate)),
+    allowSameEnd: useTrustedSameEnd,
     intervalSource: res.paramSources?.intervalHours ?? null,
     fMin: res.fMin,
     fMax: res.fMax,
@@ -189,19 +299,30 @@ function evaluateRolloverReadiness(res, prevFundingTime = null, options = false)
       periodTimeConfirmed: consistency.periodTimeConfirmed,
       periodParamsConfirmed: false,
       periodMarketDataReady: false,
+      intervalChanged,
       reason: consistency.reason,
       code: consistency.code,
     };
   }
-  const marketDataReady = !res.awaitingPeriodData;
+  const hasRecoverableGap = Boolean(res.awaitingPeriodData || res.recoverableDataGap);
+  const marketDataReady = !hasRecoverableGap;
   return {
     permanentExit: false,
     valid: marketDataReady,
     periodTimeConfirmed: true,
     periodParamsConfirmed: true,
     periodMarketDataReady: marketDataReady,
-    reason: marketDataReady ? null : "新周期已确认，但暂未收到可用溢价行情",
-    code: marketDataReady ? "ok" : "awaiting_period_data",
+    intervalChanged,
+    reason: marketDataReady
+      ? null
+      : res.awaitingPeriodData
+        ? "新周期已确认，但暂未收到可用溢价行情"
+        : (res.twap?.pauseReason || "部分已收盘历史样本暂缺，继续退避重试"),
+    code: marketDataReady
+      ? "ok"
+      : res.awaitingPeriodData
+        ? "awaiting_period_data"
+        : "partial_period_data",
   };
 }
 
@@ -348,18 +469,25 @@ function ensureRolloverTracker(id, res, nowLocal) {
   return tracker;
 }
 
-function ensurePeriodSyncTracker(id, res, nowLocal, reason) {
+function ensurePeriodSyncTracker(id, res, nowLocal, reason, trustedSnap = null) {
   const existing = state.rolloverTrackers.get(id);
   if (existing && existing.symbol === state.symbol && !existing.completed) {
     existing.reason = "period_syncing";
+    existing.isAwaitingDataOnly = false;
     existing.stopAutoRetry = false;
+    if (trustedSnap && !Number.isFinite(existing.previousFundingTime)) {
+      existing.previousFundingTime = trustedSnap.tEndMs;
+      existing.previousIntervalHours = trustedSnap.intervalHours;
+      existing.isPeriodSyncOnly = false;
+    }
     return existing;
   }
+  const hasSnap = Boolean(trustedSnap && Number.isFinite(trustedSnap.tEndMs));
   const tracker = {
     exchangeId: id,
     symbol: state.symbol,
-    previousFundingTime: null,
-    previousIntervalHours: null,
+    previousFundingTime: hasSnap ? trustedSnap.tEndMs : null,
+    previousIntervalHours: hasSnap ? trustedSnap.intervalHours : null,
     attempts: 0,
     lastAttemptMs: 0,
     nextRetryMs: nowLocal + ROLLOVER_RETRY_DELAYS_MS[1],
@@ -368,7 +496,7 @@ function ensurePeriodSyncTracker(id, res, nowLocal, reason) {
     exhausted: false,
     stopAutoRetry: false,
     reason: "period_syncing",
-    isPeriodSyncOnly: true,
+    isPeriodSyncOnly: !hasSnap,
     isAwaitingDataOnly: false,
     lastSettled: null,
   };
@@ -377,16 +505,12 @@ function ensurePeriodSyncTracker(id, res, nowLocal, reason) {
   return tracker;
 }
 
-function ensureAwaitingDataTracker(id, res, nowLocal) {
+function ensureAwaitingDataTracker(id, res, nowLocal, reason = "awaiting_period_data") {
   const existing = state.rolloverTrackers.get(id);
   const src = String(res.paramSources?.intervalHours || "").trim();
-  const hadReliableIntervalSource =
-    Boolean(src) &&
-    !src.startsWith("fallback_") &&
-    src !== "missing" &&
-    src !== "unknown";
+  const hadReliableIntervalSource = isReliableIntervalSource(src);
   if (existing && existing.symbol === state.symbol && !existing.completed) {
-    existing.reason = "awaiting_period_data";
+    existing.reason = reason;
     if (hadReliableIntervalSource) existing.requireReliableIntervalSource = true;
     return existing;
   }
@@ -402,14 +526,16 @@ function ensureAwaitingDataTracker(id, res, nowLocal) {
     completed: false,
     exhausted: false,
     stopAutoRetry: false,
-    reason: "awaiting_period_data",
+    reason,
     isPeriodSyncOnly: false,
     isAwaitingDataOnly: true,
     requireReliableIntervalSource: hadReliableIntervalSource,
     lastSettled: null,
   };
   state.rolloverTrackers.set(id, tracker);
-  res.rolloverAwaitingData = true;
+  if (reason === "awaiting_period_data") {
+    res.rolloverAwaitingData = true;
+  }
   return tracker;
 }
 
@@ -423,8 +549,83 @@ function isAdjacentPreviousSettled(lastSettled, res) {
 }
 
 function recordExchangeResult(id, res, sym) {
+  const nowLocal = Date.now();
   const tracker = state.rolloverTrackers.get(id);
-  if (res.status === "ok" && res.isSettled && Number.isFinite(res.settledFundingRate)) {
+  const trustedSnap = res?.status === "ok" && res.contract
+    ? getTrustedPeriod(id, sym, res.contract)
+    : getTrustedPeriod(id, sym);
+
+  // Unified period consistency validation across ALL entry points (cold start, click, submit, auto, rollover, sleep).
+  const activeTracker = tracker && tracker.symbol === sym && !tracker.completed ? tracker : null;
+
+  // Reject stale older settled responses during an active rollover before updating lastSettled or rendering "已结算".
+  // Fall back to trustedSnap.tEndMs when activeTracker.previousFundingTime is null (e.g. isAwaitingDataOnly).
+  const rolloverRefEndMs = Number.isFinite(activeTracker?.previousFundingTime)
+    ? activeTracker.previousFundingTime
+    : Number.isFinite(trustedSnap?.tEndMs)
+      ? trustedSnap.tEndMs
+      : null;
+  const isStaleRolloverSettled =
+    Boolean(
+      res.status === "ok" &&
+      activeTracker &&
+      !activeTracker.isPeriodSyncOnly &&
+      Number.isFinite(rolloverRefEndMs) &&
+      Number.isFinite(res.tEndMs) &&
+      res.tEndMs < rolloverRefEndMs - 60000
+    );
+  if (isStaleRolloverSettled) {
+    res.isSettled = false;
+    res.settledFundingRate = null;
+    res.settledFundingTime = null;
+    res.periodSyncing = true;
+    res.isExpired = false;
+    res.rolloverInvalidReason = "返回了早于待切换结算时刻的旧周期记录，等待同步";
+    invalidateExchangeCache(id);
+    activeTracker.inFlight = false;
+    if (activeTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+      activeTracker.exhausted = true;
+    }
+    res.rolloverPending = true;
+    res.expiryRetryExhausted = activeTracker.exhausted;
+    activeTracker.reason = "period_syncing";
+    activeTracker.stopAutoRetry = false;
+    if (activeTracker.lastSettled) {
+      res.previousSettled = activeTracker.lastSettled;
+    }
+    state.results.set(id, res);
+    return;
+  }
+
+  const useSameEndSnap =
+    res.status === "ok" &&
+    trustedSnap &&
+    Number.isFinite(res.tEndMs) &&
+    Math.abs(res.tEndMs - trustedSnap.tEndMs) <= 60000 &&
+    (Boolean(activeTracker?.isPeriodSyncOnly) || getResultExchangeNowMs(res) < trustedSnap.tEndMs);
+  const readiness = evaluateRolloverReadiness(
+    res,
+    activeTracker && !useSameEndSnap ? activeTracker.previousFundingTime : null,
+    {
+      isPeriodSyncOnly: Boolean(activeTracker?.isPeriodSyncOnly),
+      isAwaitingDataOnly: Boolean(activeTracker?.isAwaitingDataOnly),
+      requireReliableIntervalSource: true,
+      trustedSnap,
+      previousIntervalHours: activeTracker?.previousIntervalHours ?? trustedSnap?.intervalHours ?? null,
+    }
+  );
+
+  const isParamConflict = res.status === "ok" && isParamConflictCode(readiness.code);
+
+  // Only persist settled history after checking the record is not a stale/conflicting older cycle.
+  const canAcceptSettledRecord =
+    res.status === "ok" &&
+    res.isSettled &&
+    Number.isFinite(res.settledFundingRate) &&
+    !isParamConflict &&
+    (!activeTracker || !Number.isFinite(activeTracker.previousFundingTime) || res.tEndMs >= activeTracker.previousFundingTime - 60000) &&
+    (!trustedSnap || !Number.isFinite(res.tEndMs) || res.tEndMs >= trustedSnap.tEndMs - 60000);
+  if (canAcceptSettledRecord) {
     const settledInfo = {
       tEndMs: res.tEndMs,
       fundingTime: res.settledFundingTime || res.tEndMs,
@@ -432,102 +633,180 @@ function recordExchangeResult(id, res, sym) {
       intervalHours: res.intervalHours,
     };
     state.lastSettledByExchange.set(id, settledInfo);
-    if (tracker && tracker.symbol === sym && !tracker.completed) {
-      tracker.lastSettled = settledInfo;
+    if (activeTracker) {
+      activeTracker.lastSettled = settledInfo;
     }
   }
-  if (tracker && tracker.symbol === sym && !tracker.completed) {
-    const readiness = evaluateRolloverReadiness(res, tracker.previousFundingTime, {
-      isPeriodSyncOnly: Boolean(tracker.isPeriodSyncOnly),
-      isAwaitingDataOnly: Boolean(tracker.isAwaitingDataOnly),
-      requireReliableIntervalSource:
-        typeof tracker.requireReliableIntervalSource === "boolean"
-          ? tracker.requireReliableIntervalSource
-          : null,
-    });
-    if (readiness.permanentExit) {
-      tracker.completed = true;
-      tracker.inFlight = false;
-      tracker.stopAutoRetry = true;
+
+  if (readiness.permanentExit) {
+    if (activeTracker) {
+      activeTracker.completed = true;
+      activeTracker.inFlight = false;
+      activeTracker.stopAutoRetry = true;
       state.rolloverTrackers.delete(id);
-    } else if (readiness.valid) {
-      tracker.completed = true;
-      tracker.inFlight = false;
-      tracker.exhausted = false;
-      tracker.stopAutoRetry = false;
-      if (tracker.lastSettled && isAdjacentPreviousSettled(tracker.lastSettled, res)) {
-        res.previousSettled = tracker.lastSettled;
-      }
-      state.rolloverTrackers.delete(id);
-    } else {
-      tracker.inFlight = false;
-      if (tracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
-        tracker.exhausted = true;
+    }
+    state.results.set(id, res);
+    return;
+  }
+
+  const allowUnverifiedMultiPeriodDegrade =
+    readiness.code === "settlement_history_unavailable" &&
+    (readiness.intervalChanged || (activeTracker && activeTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length));
+
+  if (allowUnverifiedMultiPeriodDegrade) {
+    res.periodUnverified = true;
+    res.periodSyncing = false;
+    res.rolloverInvalidReason = readiness.reason;
+    res.isExpired = false;
+    const hasDataGap = Boolean(res.awaitingPeriodData || res.recoverableDataGap);
+    if (hasDataGap) {
+      const gapReason = res.awaitingPeriodData ? "awaiting_period_data" : "partial_period_data";
+      const gapTracker = activeTracker || ensureAwaitingDataTracker(id, res, nowLocal, gapReason);
+      gapTracker.inFlight = false;
+      gapTracker.reason = gapReason;
+      if (gapTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+        gapTracker.exhausted = true;
+        // Keep 60s low-freq recovery alive while period verification is still unavailable.
+        gapTracker.reason = "period_unverified";
+        gapTracker.stopAutoRetry = false;
+        gapTracker.nextRetryMs = nowLocal + ROLLOVER_LOW_FREQ_RETRY_MS;
       }
       res.rolloverPending = true;
-      res.expiryRetryExhausted = tracker.exhausted;
+      res.expiryRetryExhausted = gapTracker.exhausted;
+      if (res.awaitingPeriodData) res.rolloverAwaitingData = true;
+    } else {
+      const unvTracker = ensurePeriodSyncTracker(id, res, nowLocal, readiness.reason, trustedSnap);
+      unvTracker.inFlight = false;
+      unvTracker.reason = "period_unverified";
+      unvTracker.exhausted = unvTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length;
+      unvTracker.stopAutoRetry = false;
+      unvTracker.nextRetryMs = nowLocal + ROLLOVER_LOW_FREQ_RETRY_MS;
+    }
+    state.results.set(id, res);
+    return;
+  }
 
-      if (readiness.periodTimeConfirmed && !readiness.periodParamsConfirmed) {
-        // Parameter/window conflict: preserve tracker, invalidate cached metadata, pause prediction.
-        res.periodSyncing = true;
-        res.rolloverInvalidReason = readiness.reason;
-        res.isExpired = false;
-        tracker.reason = "period_syncing";
-        tracker.stopAutoRetry = false;
-        invalidateExchangeCache(id);
-        if (tracker.lastSettled) {
-          res.previousSettled = tracker.lastSettled;
+  if (readiness.valid) {
+    const coldHistoryUnavailable = !trustedSnap && !activeTracker?.previousFundingTime && res.latestSettledStatus === "error";
+    res.periodUnverified = coldHistoryUnavailable;
+    if (!coldHistoryUnavailable) {
+      saveTrustedPeriod(id, sym, res);
+      if (activeTracker) {
+        activeTracker.completed = true;
+        activeTracker.inFlight = false;
+        activeTracker.exhausted = false;
+        activeTracker.stopAutoRetry = false;
+        if (activeTracker.lastSettled && isAdjacentPreviousSettled(activeTracker.lastSettled, res)) {
+          res.previousSettled = activeTracker.lastSettled;
         }
-      } else if (readiness.periodTimeConfirmed && readiness.periodParamsConfirmed && !readiness.periodMarketDataReady) {
-        // New period confirmed but klines/premium empty: keep finite backoff retry and wait.
-        res.awaitingPeriodData = true;
-        res.rolloverAwaitingData = true;
-        res.rolloverInvalidReason = readiness.reason;
-        res.isExpired = false;
-        tracker.reason = "awaiting_period_data";
-        if (tracker.exhausted) {
-          tracker.stopAutoRetry = true;
-        }
-        if (tracker.lastSettled && isAdjacentPreviousSettled(tracker.lastSettled, res)) {
-          res.previousSettled = tracker.lastSettled;
-        }
+        state.rolloverTrackers.delete(id);
       } else {
-        tracker.reason = readiness.code;
-        tracker.stopAutoRetry = false;
-        const effNow = Date.now() + (Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
-        if (res.status === "ok" && !res.isSettled && !isInSettlementGrace(res, effNow)) {
-          res.isExpired = true;
-          if (res.tEndMs > (tracker.previousFundingTime ?? -Infinity)) {
-            res.rolloverInvalidReason = readiness.reason || "新周期返回参数不完整或无效，正在退避重试";
-          }
+        const lastSettled = state.lastSettledByExchange.get(id);
+        if (isAdjacentPreviousSettled(lastSettled, res)) {
+          res.previousSettled = lastSettled;
         }
+      }
+    } else {
+      if (!res.rolloverInvalidReason) {
+        res.rolloverInvalidReason = "历史结算记录暂不可用，当前按周期参数降级显示";
+      }
+      // Keep finite backoff (then 60s low-freq) retry so transient cold-start 503 auto-verifies even with auto-refresh OFF.
+      const coldTracker = ensurePeriodSyncTracker(id, res, nowLocal, res.rolloverInvalidReason, null);
+      coldTracker.inFlight = false;
+      coldTracker.reason = "period_unverified";
+      coldTracker.isPeriodSyncOnly = true;
+      coldTracker.stopAutoRetry = false;
+      if (coldTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+        coldTracker.exhausted = true;
+        coldTracker.nextRetryMs = nowLocal + ROLLOVER_LOW_FREQ_RETRY_MS;
+      }
+      res.rolloverPending = true;
+      res.expiryRetryExhausted = coldTracker.exhausted;
+    }
+    state.results.set(id, res);
+    return;
+  }
+
+  const isMarketDataGap =
+    res.status === "ok" &&
+    readiness.periodTimeConfirmed &&
+    readiness.periodParamsConfirmed &&
+    !readiness.periodMarketDataReady;
+
+  if (isParamConflict) {
+    res.isSettled = false;
+    res.settledFundingRate = null;
+    res.settledFundingTime = null;
+    res.periodSyncing = true;
+    res.rolloverInvalidReason = readiness.reason;
+    res.isExpired = false;
+    invalidateExchangeCache(id);
+    const syncTracker = ensurePeriodSyncTracker(id, res, nowLocal, readiness.reason, trustedSnap);
+    syncTracker.inFlight = false;
+    if (syncTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+      syncTracker.exhausted = true;
+    }
+    res.rolloverPending = true;
+    res.expiryRetryExhausted = syncTracker.exhausted;
+    syncTracker.reason = "period_syncing";
+    syncTracker.stopAutoRetry = false;
+    if (syncTracker.lastSettled) {
+      res.previousSettled = syncTracker.lastSettled;
+    }
+  } else if (isMarketDataGap) {
+    if (res.latestSettledStatus !== "error") {
+      saveTrustedPeriod(id, sym, res);
+    } else {
+      res.periodUnverified = true;
+    }
+    const gapReason = res.awaitingPeriodData ? "awaiting_period_data" : "partial_period_data";
+    const gapTracker = activeTracker
+      ? activeTracker
+      : ensureAwaitingDataTracker(id, res, nowLocal, gapReason);
+    gapTracker.inFlight = false;
+    if (gapTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+      gapTracker.exhausted = true;
+    }
+    res.rolloverPending = true;
+    res.expiryRetryExhausted = gapTracker.exhausted;
+    res.isExpired = false;
+    if (res.awaitingPeriodData) {
+      res.rolloverAwaitingData = true;
+      res.rolloverInvalidReason = readiness.reason;
+    } else {
+      res.rolloverAwaitingData = false;
+    }
+    gapTracker.reason = gapReason;
+    if (gapTracker.exhausted) {
+      if (res.periodUnverified) {
+        // Keep 60s low-freq verification alive even when market data is missing/partial.
+        gapTracker.reason = "period_unverified";
+        gapTracker.stopAutoRetry = false;
+        gapTracker.nextRetryMs = nowLocal + ROLLOVER_LOW_FREQ_RETRY_MS;
+      } else {
+        gapTracker.stopAutoRetry = true;
+      }
+    }
+    if (gapTracker.lastSettled && isAdjacentPreviousSettled(gapTracker.lastSettled, res)) {
+      res.previousSettled = gapTracker.lastSettled;
+    }
+  } else if (activeTracker) {
+    activeTracker.inFlight = false;
+    if (activeTracker.attempts >= ROLLOVER_RETRY_DELAYS_MS.length) {
+      activeTracker.exhausted = true;
+    }
+    res.rolloverPending = true;
+    res.expiryRetryExhausted = activeTracker.exhausted;
+    activeTracker.reason = readiness.code;
+    activeTracker.stopAutoRetry = false;
+    const effNow = nowLocal + (Number.isFinite(res.clockOffsetMs) ? res.clockOffsetMs : 0);
+    if (res.status === "ok" && !res.isSettled && !isInSettlementGrace(res, effNow)) {
+      res.isExpired = true;
+      if (res.tEndMs > (activeTracker.previousFundingTime ?? -Infinity)) {
+        res.rolloverInvalidReason = readiness.reason || "新周期返回参数不完整或无效，正在退避重试";
       }
     }
   } else if (res.status === "ok") {
-    if (!isPermanentExitResult(res)) {
-      const initialCheck = validatePeriodConsistency({
-        tStartMs: res.tStartMs,
-        tEndMs: res.tEndMs,
-        intervalHours: res.intervalHours,
-        exchangeNowMs: getResultExchangeNowMs(res),
-        previousFundingTime: null,
-        latestSettledTimeMs: res.latestSettledTimeMs ?? null,
-        intervalSource: res.paramSources?.intervalHours ?? null,
-        fMin: res.fMin,
-        fMax: res.fMax,
-        interest8h: res.interest8h,
-        requireReliableIntervalSource: false,
-        requireActiveWindow: false,
-      });
-      if (!initialCheck.valid) {
-        res.periodSyncing = true;
-        res.rolloverInvalidReason = initialCheck.reason;
-        invalidateExchangeCache(id);
-        ensurePeriodSyncTracker(id, res, Date.now(), initialCheck.reason);
-      } else if (res.awaitingPeriodData && !res.isSettled && !res.isExpired) {
-        ensureAwaitingDataTracker(id, res, Date.now());
-      }
-    }
     const lastSettled = state.lastSettledByExchange.get(id);
     if (isAdjacentPreviousSettled(lastSettled, res)) {
       res.previousSettled = lastSettled;
@@ -758,14 +1037,14 @@ function computePredictionForRow(res) {
     hlCapped: Boolean(res.flags?.hlCapped),
     hlDeadzone: Boolean(res.flags?.hlDeadzone),
     missingCount: twap.missingCount || 0,
-    pauseReason: res.rolloverInvalidReason || twap.pauseReason || null,
+    pauseReason: res.rolloverInvalidReason || res.premiumPauseReason || twap.pauseReason || null,
   });
 }
 
 function isDeterministicSummaryRow(res, pred) {
   if (!res || !pred) return false;
   if (res.isSettled || pred.statusCode === "settled") return false;
-  if (res.periodSyncing || res.isPremiumStale) return false;
+  if (res.periodSyncing || res.periodUnverified || res.isPremiumStale) return false;
   if (res.isProxy || res.isDegraded || pred.dataDegraded) return false;
   if (res.isHyperliquid) return false;
   if (
@@ -952,6 +1231,21 @@ function buildStatusBadges(res, pred) {
       );
     }
   }
+  if (
+    res.periodUnverified &&
+    pred.statusCode !== "settled" &&
+    pred.statusCode !== "expired" &&
+    pred.statusCode !== "period_syncing" &&
+    pred.statusCode !== "awaiting_period_data"
+  ) {
+    stack.appendChild(
+      h("span", {
+        className: "badge badge-flag-orange",
+        textContent: "历史核验降级",
+        title: res.rolloverInvalidReason || "历史结算记录暂不可用，当前结果未计入确定性汇总",
+      })
+    );
+  }
   if (res.isDegraded || res.isProxy) {
     stack.appendChild(
       h("span", {
@@ -973,7 +1267,7 @@ function buildStatusBadges(res, pred) {
       })
     );
   }
-  if (res.flags?.minuteApprox1h) {
+  if (res.flags?.minuteApprox1h && pred.statusCode !== "period_syncing") {
     stack.appendChild(
       h("span", {
         className: "badge badge-approaching",
@@ -1063,7 +1357,7 @@ function buildDrawerRow(res, pred) {
       })
     );
   }
-  if (res.flags?.minuteApprox1h && pred.statusCode !== "settled" && pred.statusCode !== "insufficient") {
+  if (res.flags?.minuteApprox1h && pred.statusCode !== "settled" && pred.statusCode !== "insufficient" && pred.statusCode !== "period_syncing") {
     alerts.push(
       h("div", {
         className: "alert-banner amber",
@@ -1084,6 +1378,14 @@ function buildDrawerRow(res, pred) {
       h("div", {
         className: "alert-banner orange",
         textContent: `⚠ 周期参数同步中：${res.rolloverInvalidReason || pred.pauseReason || "结算窗口与周期参数尚未一致"}。已暂停预测并隐藏临界值，系统正在刷新参数缓存并退避重试。`,
+      })
+    );
+  }
+  if (res.periodUnverified && pred.statusCode !== "period_syncing") {
+    alerts.push(
+      h("div", {
+        className: "alert-banner orange",
+        textContent: `⚠ 历史核验降级：${res.rolloverInvalidReason || "历史结算记录暂不可用，当前按周期参数降级显示"}，已排除出确定性汇总。`,
       })
     );
   }
@@ -1178,7 +1480,7 @@ function buildDrawerRow(res, pred) {
       n.includes("±0.5%/h 封顶") ||
       n.includes("死区") ||
       n.includes("next_period") ||
-      (res.isPremiumStale && n.includes("溢价滞后"))
+      (res.isPremiumStale && (n.includes("溢价滞后") || n.includes("溢价数据滞后")))
     ) {
       continue;
     }
@@ -1285,11 +1587,19 @@ function buildDrawerRow(res, pred) {
     mark_index_proxy: "Mark-Index 实时代理",
     unavailable: "不可用",
   };
+  const tsKindLabels = {
+    response_return_time: "接口返回时间",
+    sample_generated_time: "采样生成时间",
+    bar_close: "K线收盘时间",
+    bar_open: "K线开盘时间",
+    snapshot_no_ts: "无独立采样时间",
+  };
   const pNowSrcLabel = pNowSourceLabels[res.pNowSource] || "—";
+  const tsKindNote = res.premiumTimestampKind ? `，${tsKindLabels[res.premiumTimestampKind] || res.premiumTimestampKind}` : "";
   const premiumUpdateText = isSyncing
     ? "同步中"
     : Number.isFinite(res.premiumUpdatedAtMs)
-      ? `${fmtTimeStamp(res.premiumUpdatedAtMs)}（${pNowSrcLabel}${Number.isFinite(res.premiumLagMs) ? `，滞后 ${(res.premiumLagMs / 1000).toFixed(1)}s` : ""}）`
+      ? `${fmtTimeStamp(res.premiumUpdatedAtMs)}（${pNowSrcLabel}${tsKindNote}${Number.isFinite(res.premiumLagMs) ? `，滞后 ${(res.premiumLagMs / 1000).toFixed(1)}s` : ""}）`
       : Number.isFinite(res.premiumBarStartTs)
         ? `当根开盘 ${fmtTimeStamp(res.premiumBarStartTs)}（${pNowSrcLabel}，无精确更新时间）`
         : res.pNowSource === "live_provisional" || res.pNowSource === "mark_index_proxy"
@@ -1486,18 +1796,43 @@ function replaceExchangeRow(id) {
   }
 }
 
+function buildFetchOptions(id, sym, tracker = null, explicitPrevFt = null) {
+  const trustedSnap = getTrustedPeriod(id, sym);
+  const currentRes = state.results.get(id);
+  const offsetMs = Number.isFinite(currentRes?.clockOffsetMs)
+    ? currentRes.clockOffsetMs
+    : Number.isFinite(trustedSnap?.clockOffsetMs)
+      ? trustedSnap.clockOffsetMs
+      : 0;
+  const effNow = Date.now() + offsetMs;
+  const prevFt = Number.isFinite(explicitPrevFt)
+    ? explicitPrevFt
+    : tracker && Number.isFinite(tracker.previousFundingTime)
+      ? tracker.previousFundingTime
+      : trustedSnap && effNow >= trustedSnap.tEndMs
+        ? trustedSnap.tEndMs
+        : null;
+  const needsInvalidation = Boolean(
+    (tracker && !tracker.stopAutoRetry) ||
+    (trustedSnap && effNow >= trustedSnap.tEndMs)
+  );
+  const fetchOptions = {
+    verifyColdStart: !trustedSnap || Boolean(tracker?.isPeriodSyncOnly) || Boolean(tracker?.reason === "period_unverified"),
+  };
+  if (Number.isFinite(prevFt)) {
+    fetchOptions.previousFundingTime = prevFt;
+  }
+  return { fetchOptions, needsInvalidation };
+}
+
 async function retryExchange(id, { invalidateCache = false, isRollover = false, previousFundingTime = null } = {}) {
   if (!state.symbol || state.retrying.has(id) || state.inFlightExchanges.has(id)) return;
   const sym = state.symbol;
   const seq = state.requestSeq;
   const exSeq = nextExchangeSeq(id);
   const tracker = isRollover ? state.rolloverTrackers.get(id) : getRolloverTracker(id);
-  const prevFt = Number.isFinite(previousFundingTime)
-    ? previousFundingTime
-    : tracker && Number.isFinite(tracker.previousFundingTime)
-      ? tracker.previousFundingTime
-      : null;
-  if (invalidateCache) invalidateExchangeCache(id);
+  const { fetchOptions, needsInvalidation } = buildFetchOptions(id, sym, tracker, previousFundingTime);
+  if (invalidateCache || needsInvalidation) invalidateExchangeCache(id);
   state.retrying.add(id);
   state.inFlightExchanges.add(id);
   if (tracker && tracker.symbol === sym && !tracker.completed) {
@@ -1505,7 +1840,7 @@ async function retryExchange(id, { invalidateCache = false, isRollover = false, 
   }
   replaceExchangeRow(id);
   try {
-    const res = await fetchExchange(id, sym, Number.isFinite(prevFt) ? { previousFundingTime: prevFt } : {});
+    const res = await fetchExchange(id, sym, fetchOptions);
     if (seq !== state.requestSeq || sym !== state.symbol || state.exchangeSeq.get(id) !== exSeq) {
       return;
     }
@@ -1595,9 +1930,11 @@ function buildRow(meta) {
     if (tracker) {
       const retryContextLabel = tracker.isPeriodSyncOnly
         ? "周期参数校验重试中（按退避策略自动恢复，也可手动重试）"
-        : tracker.isAwaitingDataOnly
-          ? "等待新周期行情重试中（按退避策略自动恢复，也可手动重试）"
-          : "跨周期切换重试中（按退避策略自动恢复，也可手动重试）";
+        : tracker.reason === "partial_period_data"
+          ? "部分新周期行情暂缺重试中（按退避策略自动恢复，也可手动重试）"
+          : tracker.isAwaitingDataOnly
+            ? "等待新周期行情重试中（按退避策略自动恢复，也可手动重试）"
+            : "跨周期切换重试中（按退避策略自动恢复，也可手动重试）";
       errChildren.push(
         h("div", {
           className: "err-hint",
@@ -1958,21 +2295,18 @@ async function runSearch(rawSymbol, { silent = false, invalidateCaches = false }
     const exSeq = nextExchangeSeq(meta.id);
     // Keep rolloverTracker.inFlight synced with runSearch so tickCountdowns never fires a competing retry.
     const activeTracker = getRolloverTracker(meta.id);
+    const { fetchOptions, needsInvalidation } = buildFetchOptions(meta.id, base, activeTracker);
     if (activeTracker && !activeTracker.stopAutoRetry) {
       activeTracker.inFlight = true;
-      if (!invalidateCaches) invalidateExchangeCache(meta.id);
+    }
+    if (!invalidateCaches && needsInvalidation) {
+      invalidateExchangeCache(meta.id);
     }
     state.inFlightExchanges.add(meta.id);
     if (silent && activeTracker && !activeTracker.stopAutoRetry) {
       replaceExchangeRow(meta.id);
     }
-    return fetchExchange(
-      meta.id,
-      base,
-      activeTracker && Number.isFinite(activeTracker.previousFundingTime)
-        ? { previousFundingTime: activeTracker.previousFundingTime }
-        : {}
-    )
+    return fetchExchange(meta.id, base, fetchOptions)
       .then((res) => {
         if (seq !== state.requestSeq || base !== state.symbol || state.exchangeSeq.get(meta.id) !== exSeq) return;
         state.inFlightExchanges.delete(meta.id);

@@ -6,7 +6,7 @@ import {
   formatOneSidedBoundPct,
   getCriticalDigits,
   roundCriticalPct,
-} from "./math.js?v=20261230-4";
+} from "./math.js?v=20261230-5";
 
 function fmtPctShort(v, side = null, nearSettlement = false, forcedDigits = null) {
   if (!Number.isFinite(v)) return "—";

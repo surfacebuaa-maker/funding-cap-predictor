@@ -262,6 +262,29 @@ def _strict_num(v: Any) -> Optional[float]:
     return n if math.isfinite(n) else None
 
 
+MAX_VALID_EPOCH_MS = 4102444800000
+
+
+def _is_valid_epoch_ms(ms: Optional[float]) -> bool:
+    return ms is not None and math.isfinite(ms) and 1e12 < ms < MAX_VALID_EPOCH_MS
+
+
+def _resolve_bar_close_time_ms(
+    ts: float,
+    has_explicit_close: bool,
+    raw_close: Any,
+    slot_close_ts: float,
+    window_mode: str,
+) -> Tuple[float, bool]:
+    fallback = ts if window_mode == "end_inclusive" else slot_close_ts
+    if not has_explicit_close:
+        return fallback, False
+    ct = _strict_num(raw_close)
+    if _is_valid_epoch_ms(ct) and ct >= ts and slot_close_ts - 1 <= ct <= slot_close_ts:
+        return ct, False
+    return fallback, True
+
+
 def py_weighted_state(
     samples: List[Dict[str, Any]],
     interval_hours: float,
@@ -281,19 +304,37 @@ def py_weighted_state(
     w_tot = float(m if mode == "equal" else m * (m + 1) / 2.0)
 
     valid = []
+    invalid_ts_count = 0
+    invalid_close_count = 0
     for s in samples or []:
         if not isinstance(s, dict):
             continue
         ts = _strict_num(s.get("ts"))
         p = _strict_num(s.get("p"))
-        ct = _strict_num(s.get("closeTimeMs"))
-        if ts is None or p is None:
+        if ts is None:
+            if s.get("ts") not in (None, ""):
+                invalid_ts_count += 1
             continue
+        if not _is_valid_epoch_ms(ts):
+            invalid_ts_count += 1
+            continue
+        if p is None:
+            continue
+        has_explicit_close = "closeTimeMs" in s and s.get("closeTimeMs") is not None
+        if "closeTimeMs" in s and s.get("closeTimeMs") is None:
+            # Explicit null counts as invalid explicit closeTimeMs
+            has_explicit_close = True
         confirmed = None if s.get("confirmed") is None else bool(s.get("confirmed"))
-        valid.append({"ts": ts, "p": p, "closeTimeMs": ct, "confirmed": confirmed})
+        valid.append({
+            "ts": ts,
+            "p": p,
+            "hasExplicitClose": has_explicit_close,
+            "rawCloseTimeMs": s.get("closeTimeMs"),
+            "confirmed": confirmed,
+        })
     valid.sort(key=lambda x: x["ts"])
 
-    base_ts = t_start_ms if (t_start_ms is not None and math.isfinite(t_start_ms)) else (valid[0]["ts"] if valid else None)
+    base_ts = t_start_ms if (t_start_ms is not None and _is_valid_epoch_ms(t_start_ms)) else (valid[0]["ts"] if valid else None)
     end_ts = base_ts + m * slot_duration_ms if base_ts is not None else None
 
     expected = 0
@@ -326,6 +367,8 @@ def py_weighted_state(
             "trailingMissingCount": 0,
             "interiorMissingCount": 0,
             "duplicateCount": dup,
+            "invalidTimestampCount": invalid_ts_count,
+            "invalidCloseTimeCount": invalid_close_count,
             "provisionalCount": prov_cnt,
             "coverageRatio": 1.0 if miss == 0 else 0.0,
             "isSamplingComplete": False,
@@ -352,12 +395,24 @@ def py_weighted_state(
             idx = int(math.floor((s["ts"] - base_ts) / slot_duration_ms)) + 1
         if idx < 1 or idx > m:
             continue
+        slot_start = base_ts + (idx - 1) * slot_duration_ms
         slot_close = base_ts + idx * slot_duration_ms
+        if now_ms is not None and math.isfinite(now_ms):
+            if window_mode == "end_inclusive":
+                if slot_start > now_ms:
+                    continue
+            elif s["ts"] > now_ms:
+                continue
+        eff_close, bad_close = _resolve_bar_close_time_ms(
+            s["ts"], s["hasExplicitClose"], s["rawCloseTimeMs"], slot_close, window_mode
+        )
+        if bad_close:
+            invalid_close_count += 1
         is_closed = True
         if s["confirmed"] is False:
             is_closed = False
         elif now_ms is not None and math.isfinite(now_ms):
-            is_closed = s["closeTimeMs"] <= now_ms if s["closeTimeMs"] is not None else slot_close <= now_ms
+            is_closed = eff_close <= now_ms
         if not is_closed:
             prov_cnt += 1
             continue
@@ -455,6 +510,8 @@ def py_weighted_state(
         "trailingMissingCount": trailing,
         "interiorMissingCount": len(unfilled_int),
         "duplicateCount": dup,
+        "invalidTimestampCount": invalid_ts_count,
+        "invalidCloseTimeCount": invalid_close_count,
         "provisionalCount": prov_cnt,
         "coverageRatio": cov,
         "isSamplingComplete": is_sampling_complete,
@@ -717,6 +774,9 @@ def verify_js_math_parity() -> Dict[str, Any]:
         {"name": "lin_dup_unordered_okx", "mode": "linear", "iv": 1, "tStartMs": t0, "nowMs": t0 + 245000, "windowMode": "start_inclusive", "samples": [{"ts": t0 + 120000, "p": 0.003}, {"ts": t0 + 15000, "p": 0.009}, {"ts": t0 + 5000, "p": 0.001}, {"ts": t0 + 60000, "p": 0.002}, {"ts": t0 + 180000, "p": 0.004}]},
         {"name": "gate_end_inclusive", "mode": "linear", "iv": 1, "tStartMs": t0, "nowMs": t0 + 185000, "windowMode": "end_inclusive", "samples": [{"ts": t0, "p": 0.99}, {"ts": t0 + 60000, "p": 0.001}, {"ts": t0 + 120000, "p": 0.002}, {"ts": t0 + 180000, "p": 0.003}]},
         {"name": "null_and_nan_strict", "mode": "equal", "iv": 1, "tStartMs": t0, "nowMs": t0 + 125000, "windowMode": "start_inclusive", "samples": [{"ts": t0, "p": None}, {"ts": t0 + 60000, "p": ""}]},
+        {"name": "bad_close_zero_fallback", "mode": "equal", "iv": 1, "tStartMs": t0, "nowMs": t0 + 200, "windowMode": "start_inclusive", "samples": [{"ts": t0, "closeTimeMs": 0, "p": 0.001}]},
+        {"name": "close_59999_vs_60000", "mode": "equal", "iv": 1, "tStartMs": t0, "nowMs": t0 + 59999, "windowMode": "start_inclusive", "samples": [{"ts": t0, "closeTimeMs": t0 + 59999, "p": 0.001}, {"ts": t0 + 60000, "closeTimeMs": t0 + 120000, "p": 0.002}]},
+        {"name": "confirmed_false_never_closed", "mode": "equal", "iv": 1, "tStartMs": t0, "nowMs": t0 + 120000, "windowMode": "start_inclusive", "samples": [{"ts": t0, "closeTimeMs": t0 + 59999, "confirmed": False, "p": 0.001}]},
     ]
     mode_checks = [
         ("binance", 1, "equal"),
